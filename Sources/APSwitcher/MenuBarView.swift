@@ -38,7 +38,7 @@ struct MenuBarView: View {
                     HStack(spacing: 6) {
                         ProgressView()
                             .controlSize(.small)
-                        Text("Connecting to preferred AP…")
+                        Text("Manual connection in progress…")
                             .fontWeight(.semibold)
                         Spacer()
                     }
@@ -202,15 +202,36 @@ struct MenuBarView: View {
                 Text(monitor.scanStatus)
                     .font(.caption2)
                     .foregroundColor(.secondary)
+                Text("Scan, then Connect beside an AP within 60 seconds. Switching may briefly interrupt WiFi.")
+                    .font(.caption2)
+                    .foregroundColor(.secondary)
                 HStack(spacing: 8) {
                     ActionButton(title: "Scan APs", icon: "antenna.radiowaves.left.and.right", action: { monitor.scanForAPs() })
-                        .disabled(!enabled || monitor.scanInFlight || !monitor.isConnected || !monitor.hasLocationAccess)
+                        .disabled(!enabled || monitor.scanInFlight || monitor.isRoaming || monitor.associationLockedOut || !monitor.isConnected || !monitor.hasLocationAccess)
                 }
             }
             .opacity(enabled ? 1 : 0.25)
             .saturation(enabled ? 1 : 0)
             .grayscale(enabled ? 0 : 1)
 
+            Text(monitor.associationStatus)
+                .font(.caption)
+                .foregroundColor(monitor.associationLockedOut ? .red : .secondary)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            if !monitor.lastAssociationReport.isEmpty {
+                DisclosureGroup("Last connection diagnostics") {
+                    Text(monitor.lastAssociationReport)
+                        .font(.system(size: 10, design: .monospaced))
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    Button("Copy diagnostics") {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(monitor.lastAssociationReport, forType: .string)
+                    }
+                    .controlSize(.small)
+                }
+                .font(.caption)
+            }
             Divider()
 
             HStack(spacing: 0) {
@@ -501,7 +522,7 @@ struct APBarRow: View {
                             .foregroundColor(.secondary.opacity(0.7))
                         
                         if ap.isCurrent {
-                            Text("connected by macOS")
+                            Text("connected")
                                 .font(.system(size: 8, weight: .semibold))
                                 .foregroundColor(.green)
                                 .padding(.horizontal, 4)
@@ -523,6 +544,13 @@ struct APBarRow: View {
                 
                 Spacer()
                 
+                if !ap.isCurrent {
+                    Button("Connect") { monitor.manualConnect(ap) }
+                        .controlSize(.small)
+                        .disabled(!monitor.canManuallyConnect(ap))
+                        .help("One manual association attempt. Scan again if unavailable.")
+                }
+
                 Button {
                     monitor.setPreferred(!monitor.preferredBSSIDs.contains(ap.bssid), forBSSID: ap.bssid)
                 } label: {
@@ -635,7 +663,7 @@ struct SettingsSection: View {
                     set: { monitor.setPreferredMinimumRSSI(Int($0)) }
                 ), in: -90 ... -40, step: 1)
                 .controlSize(.small)
-                Text("Preference preview only. This build never forces an association. Stars and signal limits are saved.")
+                Text("Preference preview only. Stars and signal limits are saved, but only the explicit Connect button can initiate association.")
                     .font(.caption2)
                     .foregroundColor(.secondary)
 

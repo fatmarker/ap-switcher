@@ -17,7 +17,10 @@ class WiFiMonitor: ObservableObject {
     @Published var monitoringEnabled: Bool = true
     @Published private(set) var preferredModeEnabled: Bool = true
     @Published private(set) var preferredBSSIDs: Set<String> = []
-    @Published var isRoaming: Bool = false
+    @Published private(set) var isRoaming: Bool = false
+    @Published private(set) var associationLockedOut = false
+    @Published private(set) var associationStatus = "Manual connection only. No automatic switching."
+    @Published private(set) var lastAssociationReport = ""
     @Published private(set) var preferredMinimumRSSI: Int = -70
     @Published var pollInterval: TimeInterval = 5
     @Published private(set) var scanStatus = "Select Scan APs to discover nearby access points."
@@ -35,6 +38,10 @@ class WiFiMonitor: ObservableObject {
     private let historyWindow: TimeInterval = 5 * 60
     private var scanGeneration: Int = 0
     private var timersPaused = false
+    private var scannedNetworks: [String: CWNetwork] = [:]
+    private var completedScanAt: TimeInterval?
+    private let scanLifetime: TimeInterval = 60
+    private var associationAttempt: ManualAssociationAttempt?
     
     private struct DifferentialSnapshot {
         let date: Date
@@ -148,7 +155,7 @@ class WiFiMonitor: ObservableObject {
                 ? "Connected to a starred AP · macOS in control"
                 : "Starred AP below minimum · macOS in control"
         }
-        return "Safe mode · macOS in control; association disabled"
+        return "macOS in control · preferences are not enforced"
     }
 
     func setPreferred(_ preferred: Bool, forBSSID id: String) {
@@ -173,6 +180,8 @@ class WiFiMonitor: ObservableObject {
     private func clearScanResults() {
         availableAPs = []
         differentialSnapshot = nil
+        scannedNetworks = [:]
+        completedScanAt = nil
     }
 
     /// Delta (dB) between best and next-best AP on this network.
@@ -223,6 +232,7 @@ class WiFiMonitor: ObservableObject {
         timer?.invalidate()
         timer = nil
         scanGeneration &+= 1
+        associationAttempt?.cancel()
         clearScanResults()
         scanStatus = "Monitoring off."
     }
@@ -244,7 +254,7 @@ class WiFiMonitor: ObservableObject {
     }
 
     private func rescheduleTimers() {
-        guard monitoringEnabled, !timersPaused else { return }
+        guard monitoringEnabled, !timersPaused, !associationLockedOut else { return }
         timer?.invalidate()
         timer = Timer.scheduledTimer(withTimeInterval: max(1, pollInterval), repeats: true) { [weak self] _ in
             self?.checkWiFi()
@@ -258,6 +268,7 @@ class WiFiMonitor: ObservableObject {
     }
 
     func setMonitoringEnabled(_ enabled: Bool) {
+        guard !enabled || !associationLockedOut else { return }
         monitoringEnabled = enabled
         saveSettings()
         if enabled {
@@ -268,7 +279,7 @@ class WiFiMonitor: ObservableObject {
     }
     
     func checkWiFi() {
-        guard monitoringEnabled, !timersPaused, !scanInFlight else { return }
+        guard monitoringEnabled, !timersPaused, !scanInFlight, !isRoaming, !associationLockedOut else { return }
         lastCheckTime = Date()
         let previousSSID = ssid
         let auth = clLocationManager.authorizationStatus
@@ -333,7 +344,7 @@ class WiFiMonitor: ObservableObject {
 
     /// Only called by the explicit Scan APs button. No association is performed.
     func scanForAPs() {
-        guard monitoringEnabled, !timersPaused, !scanInFlight else { return }
+        guard monitoringEnabled, !timersPaused, !scanInFlight, !isRoaming, !associationLockedOut else { return }
         checkWiFi()
         guard isConnected, hasLocationAccess, !bssid.isEmpty,
               let interface = wifiClient.interface(),
@@ -341,6 +352,8 @@ class WiFiMonitor: ObservableObject {
             scanStatus = "Connect to WiFi and grant Location access before scanning."
             return
         }
+        scannedNetworks = [:]
+        completedScanAt = nil
         scanInFlight = true
         scanStatus = "Scanning for access points…"
         lastScanTime = Date()
@@ -350,6 +363,7 @@ class WiFiMonitor: ObservableObject {
             do {
                 let networks = try interface.scanForNetworks(withName: nil)
                 var byBSSID: [String: AccessPoint] = [:]
+                var networksByBSSID: [String: CWNetwork] = [:]
                 for network in networks {
                     guard network.ssid == capturedSSID,
                           let id = network.bssid, !id.isEmpty else { continue }
@@ -359,9 +373,12 @@ class WiFiMonitor: ObservableObject {
                         band: ch.map { self.bandName(for: $0) } ?? "?", isCurrent: false)
                     if let existing = byBSSID[id], existing.rssi >= ap.rssi { continue }
                     byBSSID[id] = ap
+                    networksByBSSID[id] = network
                 }
                 let results = byBSSID.values.sorted { $0.channel == $1.channel
                     ? $0.bssid < $1.bssid : $0.channel < $1.channel }
+                let freshNetworks = networksByBSSID
+                let scanCompleted = ProcessInfo.processInfo.systemUptime
                 DispatchQueue.main.async {
                     self.scanInFlight = false
                     guard self.monitoringEnabled, !self.timersPaused,
@@ -372,6 +389,8 @@ class WiFiMonitor: ObservableObject {
                         return
                     }
                     self.availableAPs = results
+                    self.scannedNetworks = freshNetworks
+                    self.completedScanAt = scanCompleted
                     if !self.availableAPs.contains(where: { $0.bssid == self.bssid }), !self.bssid.isEmpty {
                         self.availableAPs.append(AccessPoint(ssid: self.ssid, bssid: self.bssid,
                             rssi: self.signalStrength, channel: self.channel, band: self.channelBand, isCurrent: true))
@@ -392,6 +411,138 @@ class WiFiMonitor: ObservableObject {
                     guard self.monitoringEnabled, self.scanGeneration == generation else { return }
                     self.checkWiFi()
                     self.scanStatus = "Scan failed: \(message)"
+                }
+            }
+        }
+    }
+
+    /// Eligibility is checked again after the user presses Connect.
+    func canManuallyConnect(_ ap: AccessPoint) -> Bool {
+        guard monitoringEnabled, !timersPaused, !scanInFlight, !isRoaming,
+              !associationLockedOut, isConnected, hasLocationAccess, !bssid.isEmpty,
+              ap.ssid == ssid, ap.bssid != bssid, scannedNetworks[ap.bssid] != nil,
+              let completed = completedScanAt else { return false }
+        return ProcessInfo.processInfo.systemUptime - completed <= scanLifetime
+    }
+
+    /// The ONLY association entry point. No timer, preference edit or scan calls it.
+    func manualConnect(_ ap: AccessPoint) {
+        guard canManuallyConnect(ap) else {
+            associationStatus = "Connection not attempted. Scan again while connected."
+            return
+        }
+        let originalBSSID = bssid
+        let originalSSID = ssid
+        let originalRSSI = signalStrength
+        checkWiFi()
+        guard canManuallyConnect(ap), bssid == originalBSSID, ssid == originalSSID,
+              let interface = wifiClient.interface(),
+              let interfaceName = interface.interfaceName,
+              let network = scannedNetworks[ap.bssid],
+              network.bssid == ap.bssid, network.ssid == originalSSID else {
+            associationStatus = "Connection changed. Scan again before trying."
+            return
+        }
+
+        let attempt = ManualAssociationAttempt()
+        associationAttempt = attempt
+        isRoaming = true
+        // Consume scan results: each manual attempt requires a new explicit scan.
+        scannedNetworks = [:]
+        completedScanAt = nil
+        associationStatus = "One manual association in progress…"
+        lastAssociationReport = ""
+        let target = ap.bssid
+        DispatchQueue.main.asyncAfter(deadline: .now() + 10) { [weak self] in
+            guard let self = self, self.associationAttempt === attempt else { return }
+            self.associationStatus = "Still waiting for CoreWLAN. No retry will be made. Quit AP Switcher if WiFi cannot recover."
+        }
+
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self = self else { return }
+            let probe = GatewayProbe(interfaceName: interfaceName)
+            let baseline = probe.prepare()
+            var errorText: String?
+            var verified = false
+            var invoked = false
+            var apiDuration: TimeInterval?
+            var targetDuration: TimeInterval?
+            var actual: String?
+            let start = ProcessInfo.processInfo.systemUptime
+            // Revalidate the live link immediately before submitting the request.
+            if !attempt.isCancelled,
+               interface.ssid() == originalSSID, interface.bssid() == originalBSSID,
+               attempt.beginOnce() {
+                invoked = true
+                probe.start()
+                let apiStart = ProcessInfo.processInfo.systemUptime
+                do {
+                    try interface.associate(to: network, password: nil)
+                } catch {
+                    let ns = error as NSError
+                    errorText = "\(ns.domain) (\(ns.code)): \(ns.localizedDescription)"
+                }
+                apiDuration = ProcessInfo.processInfo.systemUptime - apiStart
+                // Do not retry. Observe the actual target only, with a bounded observation window.
+                if errorText == nil && !attempt.isCancelled {
+                    let deadline = ProcessInfo.processInfo.systemUptime + 5
+                    var consecutive = 0
+                    while !attempt.isCancelled && ProcessInfo.processInfo.systemUptime < deadline {
+                        actual = interface.bssid()
+                        if interface.ssid() == originalSSID && actual == target {
+                            consecutive += 1
+                            if consecutive == 2 {
+                                verified = true
+                                targetDuration = ProcessInfo.processInfo.systemUptime - apiStart
+                                break
+                            }
+                        } else { consecutive = 0 }
+                        Thread.sleep(forTimeInterval: 0.25)
+                    }
+                }
+            } else {
+                errorText = "Not submitted: monitoring disabled or original connection changed."
+            }
+            // Stop probing even if the request was cancelled or failed.
+            let measurement = probe.finish()
+            let cancelled = attempt.isCancelled
+            if !cancelled && invoked && errorText == nil {
+                actual = interface.bssid()
+                verified = verified && actual == target && interface.ssid() == originalSSID
+            }
+            let elapsed = ProcessInfo.processInfo.systemUptime - start
+            let apiText = apiDuration.map { String(format: "%.0f ms", $0 * 1000) } ?? "not submitted"
+            let targetText = targetDuration.map { String(format: "%.0f ms", $0 * 1000) } ?? "not verified"
+            let success = invoked && verified && !cancelled && errorText == nil && measurement.postReachable != false
+            let report = [
+                "Time: \(ISO8601DateFormatter().string(from: Date()))",
+                "From: \(originalBSSID) · Requested: \(target)",
+                "Observed: \(actual ?? "not verified")",
+                "CoreWLAN: \(apiText) · Target verification: \(targetText)",
+                "Observation: \(String(format: "%.0f ms", elapsed * 1000))",
+                "Gateway: \(baseline); \(measurement.summary)",
+                "Outcome: \(success ? "Target verified" : (cancelled ? "Cancelled / monitoring disabled" : (errorText ?? "Target or gateway not verified")))"
+            ].joined(separator: "\n")
+            NSLog("%@", report)
+            DispatchQueue.main.async {
+                guard self.associationAttempt === attempt else { return }
+                self.associationAttempt = nil
+                self.isRoaming = false
+                self.lastAssociationReport = report
+                if success && self.monitoringEnabled && !attempt.isCancelled {
+                    self.checkWiFi()
+                    self.roamHistory.insert(RoamEvent(date: Date(), fromBSSID: originalBSSID,
+                        toBSSID: target, signalBefore: originalRSSI, signalAfter: self.signalStrength), at: 0)
+                    self.roamHistory = Array(self.roamHistory.prefix(20))
+                    self.associationStatus = "Target verified. macOS remains in control. Scan again for another attempt."
+                } else if invoked {
+                    // Fail closed: no further scans or associations in this process.
+                    self.associationLockedOut = true
+                    self.setMonitoringEnabled(false)
+                    self.associationStatus = "Association failed or was interrupted. Monitoring stopped. Rejoin using macOS; quit if needed."
+                } else {
+                    self.associationStatus = "No association submitted. Scan again if needed."
+                    self.checkWiFi()
                 }
             }
         }
