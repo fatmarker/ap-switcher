@@ -13,6 +13,7 @@ let package = Package(
             dependencies: ["ForcedAssociationBridge"],
             path: "Sources/APSwitcher"
         ),
-        .testTarget(name: "APSwitcherTests", dependencies: ["APSwitcher", "ForcedAssociationBridge"])
+        .target(name: "AssociationTestFixtures", path: "Tests/AssociationTestFixtures", publicHeadersPath: "include"),
+        .testTarget(name: "APSwitcherTests", dependencies: ["APSwitcher", "ForcedAssociationBridge", "AssociationTestFixtures"])
     ]
 )

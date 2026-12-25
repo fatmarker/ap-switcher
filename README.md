@@ -22,4 +22,14 @@ The app keeps its macOS 14+ deployment target and does not gate on OS major vers
 
 Diagnostics include OS version, selected mode, target channel/RSSI, observed BSSID/channel changes after the call, and best-effort public BSSID/link event notification times (relative to creation of the attempt trace, not to the association call). Notification registration may fail because Apple documents an event entitlement requirement; no signing or entitlement changes are made in this experiment. Polling remains the verification fallback. Notifications are not evidence of successful association on their own.
 
-The bridge tests exercise missing and incompatible selectors without touching WiFi. Run `swift test` before installing.
+The bridge tests exercise missing and incompatible selectors, exact argument forwarding for enterprise/personal/open networks, missing credentials, NSError handling, false results, and Objective-C exceptions using inert test-only fixtures. Run `swift test` before installing. The fixtures are not a dependency of the application executable.
+
+## CoreWiFi investigation (read-only)
+
+The macOS 15.8.5 forced enterprise test returned successfully but reauthenticated on the original BSSID, not the target. This does not establish whether the target was ignored, rejected, or visited briefly before returning. To inspect the next layer without submitting another request, run:
+
+```bash
+bash scripts/inspect-corewifi.sh > ~/Desktop/corewifi-runtime.txt 2>&1
+```
+
+This builds a temporary standalone Objective-C tool, attempts to load the system CoreWiFi and CoreWLAN frameworks via dyld, and reports class names, properties, and method encodings. It does not instantiate Wi-Fi interfaces, invoke Wi-Fi selectors, access credentials, initiate a scan, send XPC requests, or alter Wi-Fi configuration. Framework loading itself is OS-controlled. No sudo, permissions changes, or app reinstall is required. The report is runtime metadata only; it cannot establish entitlement requirements or call semantics. Compare outputs on macOS 15, 26, and 27 when available; the script has no version-specific selector calls. CoreWiFi is not linked into the app. No production association code is changed in this investigation.
