@@ -45,17 +45,27 @@ run_probe() {
 
 matches() {
     local pattern="$1" input="$2"
-    /usr/bin/awk -v pattern="$pattern" '
-        tolower($0) ~ tolower(pattern) { print; n++ }
+    # awk -v interprets backslash escapes in values; use ENVIRON to
+    # preserve literal ERE escapes (e.g. the opening bracket of a selector).
+    APSW_PATTERN="$pattern" /usr/bin/awk '
+        BEGIN { pattern = tolower(ENVIRON["APSW_PATTERN"]) }
+        tolower($0) ~ pattern { print; n++ }
         END { printf "Matching lines: %d\n", n }
     ' "$input"
 }
 
 # Do not truncate the selected class/method lists at a fixed match count.
 # These lists are the evidence for distinguishing client and daemon roles.
-CLASSES='[-+]\[(CWXPC(Connection|Subsystem|InterfaceContext)|CWFXPC(Connection|RequestProxy|Client)|CWWiFiClient|CWInterface|CWFInterface)(\([^]]*\))? '
+CLASSES='[-+]\[(CWXPC(Connection|Subsystem|InterfaceContext|Manager|ConnectionProxy)|CWFXPC(Connection|RequestProxy|Client|Manager)|CWWiFiClient|CWInterface|CWFInterface)(\([^]]*\))? '
 TRANSITION='triggerRoam|roamToBssid|roamToChannel|roamHistory|queryRoamStatus|opportunistic.*roam|seamless.*transition|transition.*arbitrat|best.connected.roam|performAutoJoin|roam.*request|request.*roam|steer.*bss'
 PROTOCOLS='@protocol.*(CW|WiFi|Airport|XPC)|NSXPCInterface|interfaceWithProtocol:|setExportedInterface:|setRemoteObjectInterface:'
+# Smoke-test the regex on known method names before inspecting the binaries.
+printf '    0x10009C8B8  -[CWXPCInterfaceContext __triggerRoamWithInterface:]\n    0x18D7F1CA4  -[CWInterface(Private) roamHistory]\n' > "$WORK/fixture"
+if ! matches "$CLASSES" "$WORK/fixture" | /usr/bin/grep -qx 'Matching lines: 2'; then
+    printf 'Class inventory regex self-test failed; stopping.\n'
+    exit 1
+fi
+printf 'Class inventory regex self-test: PASS\n'
 for image in "$DAEMON" "$COREWLAN" "$COREWIFI"; do
     printf '\n=== Image %s ===\n' "$image"
     if ! run_probe "$WORK/id" "$image" -uuid; then continue; fi
@@ -69,6 +79,17 @@ for image in "$DAEMON" "$COREWLAN" "$COREWIFI"; do
     printf '\n--- Objective-C interface/protocol metadata ---\n'
     if run_probe "$WORK/objc" "$image" -objc; then
         matches "$CLASSES|$TRANSITION|$PROTOCOLS|@interface (CWXPC|CWFXPC|CWWiFiClient|CWInterface|CWFInterface)" "$WORK/objc"
+        printf '\n--- Request protocol method inventory (where metadata exists) ---\n'
+        /usr/bin/awk '
+            /@protocol[[:space:]]/ {
+                selected = ($0 ~ /@protocol[[:space:]]+(CWWiFiXPCRequestProtocol|CWFXPC[^[:space:]]*Request[^[:space:]]*|CWFXPCManagerDelegate)([[:space:]:]|$)/)
+                if (selected) { print; n++ }
+                next
+            }
+            /@interface|@end/ { selected = 0 }
+            selected && /[-+]\[/ { print; n++ }
+            END { printf "Selected protocol metadata lines: %d\n", n }
+        ' "$WORK/objc"
     fi
     printf '\n--- Transition-related selector strings ---\n'
     if run_probe "$WORK/selectors" "$image" -section __TEXT __objc_methname; then
@@ -92,12 +113,22 @@ if run_probe "$WORK/disasm" "$DAEMON" -disassemble; then
     # Tool versions differ in whether Objective-C sends get symbolic
     # annotations. This is a label/reference inventory, not a call graph.
     /usr/bin/awk '
-        /__triggerRoamWithInterface:|roamToBssid:roamToChannel:/ {
+        # Only track symbolic Objective-C labels, not instruction text.
+        # The nearest preceding label is a heuristic, not a proven caller.
+        {
             if ($0 ~ /^[[:space:]]*[-+]\[/ || $0 ~ /^[[:space:]]*0x[[:xdigit:]]+[[:space:]]+[-+]\[/) {
-                print "Method label present"
-                nlabel++
-            } else {
-                print "Named reference: output line " NR " (selector annotation; not proof of call)"
+                owner = $0
+                sub(/^.*[-+]\[/, "", owner)
+                sub(/\].*$/, "", owner)
+                if ($0 ~ /__triggerRoamWithInterface:/) {
+                    print "Method label present"
+                    nlabel++
+                }
+                next
+            }
+            if ($0 ~ /__triggerRoamWithInterface:|roamToBssid:roamToChannel:/) {
+                print "Named reference: output line " NR
+                print "  Nearest preceding Objective-C label: " (owner == "" ? "unavailable" : owner)
                 nref++
             }
         }
