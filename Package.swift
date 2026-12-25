@@ -10,6 +10,7 @@ let package = Package(
         .executableTarget(
             name: "APSwitcher",
             path: "Sources/APSwitcher"
-        )
+        ),
+        .testTarget(name: "APSwitcherTests", dependencies: ["APSwitcher"])
     ]
 )

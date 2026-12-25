@@ -1,10 +1,12 @@
 # AP Switcher
 
-A macOS menu bar utility that monitors WiFi signal strength and automatically roams (switches between) access points on the same network.
+A macOS menu bar utility that monitors WiFi signal strength and lets you manually mark preferred access points (BSSIDs). It does not automatically chase unmarked access points.
 
-iOS devices like iPhones and iPads are designed for mobility — they roam aggressively, constantly seeking out the strongest access point as you move around. MacBooks take the opposite approach. macOS prioritizes connection stability over signal strength, so it tends to hold onto the current AP even when a much stronger one is available nearby. This means your MacBook can sit with a weak, distant AP while a strong one is right next to you.
+## Preferred AP mode
 
-AP Switcher fixes this by continuously monitoring signal quality across all access points on your network and automatically switching when a significantly better option is available. It gives your Mac the roaming intelligence that Apple built into iOS but left out of macOS — configurable, visible, and under your control from the menu bar.
+Star any number of access points on your current network. When monitoring and preferred mode are enabled, the app selects the strongest starred AP at or above the configurable minimum signal (default -70 dBm). A preferred AP can be chosen even if the current unmarked AP is stronger. Preferences and names are saved across launches. Unstar an AP in its row or in Settings, including when it is out of range.
+
+If no preferred AP qualifies, or preferred mode is disabled, the app does not force any association; macOS manages roaming normally. It does not disconnect just because the signal falls below the floor. Preferences are not a system-level BSSID lock. Association attempts may briefly interrupt connectivity; a cooldown of 30 seconds after a verified transition or 60 seconds after an unverified attempt limits retries.
 
 ## Screenshots
 
@@ -18,7 +20,7 @@ AP Switcher fixes this by continuously monitoring signal quality across all acce
 
 - **Real-time signal monitoring** — RSSI, noise floor, SNR, channel, and band displayed at a glance
 - **Signal history graph** — 5-minute rolling view of signal strength
-- **Automatic AP roaming** — switches to a stronger access point when the differential exceeds a configurable threshold
+- **Preferred AP mode** — manually select multiple APs; the strongest eligible preferred AP wins
 - **Access point discovery** — scans and lists all APs on the current network with signal bars
 - **Custom AP naming** — assign friendly names (e.g. "Kitchen", "Office") to each BSSID
 - **Differential indicator** — shows how much stronger the current AP is vs. the next best
@@ -26,7 +28,7 @@ AP Switcher fixes this by continuously monitoring signal quality across all acce
 - **Menu bar indicator** — color-coded signal icon with AP name or dBm in the menu bar
 - **Roaming history** — log of recent AP switches with before/after signal levels
 - **Launch at login** — optional startup item
-- **Manual controls** — force scan, manual AP switch, WiFi restart
+- **Manual controls** — star or unstar APs, force scan, WiFi restart
 
 ## Requirements
 
@@ -71,9 +73,9 @@ The app runs entirely on-device. No data is sent anywhere.
 
 ## How It Works
 
-AP Switcher polls the current WiFi interface at a configurable interval (default 5s) to read signal strength and noise. It periodically scans for nearby access points on the same SSID (default every 30s). When it finds an AP with a signal significantly stronger than the current one (default +10 dB), it triggers a roam using CoreWLAN.
+AP Switcher polls the current WiFi interface at a configurable interval (default 5s) and scans periodically (default 30s). Only a fresh scan can trigger a preferred association, and only on the current SSID. Other APs are left to macOS. A verified BSSID transition does not guarantee uninterrupted IP connectivity.
 
-All settings — roam threshold, poll interval, scan interval, weak signal threshold, and AP names — persist across launches via UserDefaults.
+Settings and preferred BSSIDs persist in UserDefaults. The selection policy is independently unit-testable with `swift test` on macOS.
 
 ## Project Structure
 

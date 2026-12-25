@@ -38,7 +38,7 @@ struct MenuBarView: View {
                     HStack(spacing: 6) {
                         ProgressView()
                             .controlSize(.small)
-                        Text("Switching to best AP...")
+                        Text("Connecting to preferred AP…")
                             .fontWeight(.semibold)
                         Spacer()
                     }
@@ -194,36 +194,17 @@ struct MenuBarView: View {
             Divider()
 
             VStack(spacing: 8) {
-                if !monitor.betterAPs.isEmpty {
-                    Button(action: {
-                        if let best = monitor.betterAPs.first {
-                            monitor.manualRoamTo(best)
-                        }
-                    }) {
-                        HStack(spacing: 6) {
-                            if monitor.isRoaming {
-                                ProgressView()
-                                    .controlSize(.small)
-                            } else {
-                                Image(systemName: "arrow.triangle.swap")
-                            }
-                            Text(monitor.isRoaming ? "Switching..." : "Switch to Best AP")
-                        }
-                        .font(.system(size: 11, weight: .semibold))
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 6)
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .tint(Color(red: 0.36, green: 0.22, blue: 0.78))
-                    .controlSize(.small)
-                    .disabled(monitor.isRoaming || !enabled)
-                }
+                Text(monitor.preferenceStatus)
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
 
                 HStack(spacing: 8) {
                     ActionButton(title: "Scan APs", icon: "antenna.radiowaves.left.and.right", action: { monitor.scanForAPs() })
                         .disabled(!enabled || monitor.isRoaming)
 
                     ActionButton(title: "Restart WiFi", icon: "arrow.clockwise", action: { monitor.manualRestart() })
+                        .disabled(monitor.isRoaming)
                 }
             }
             .opacity(enabled ? 1 : 0.25)
@@ -542,9 +523,17 @@ struct APBarRow: View {
                 
                 Spacer()
                 
-                if !ap.isCurrent {
-                    EmptyView()
+                Button {
+                    monitor.setPreferred(!monitor.preferredBSSIDs.contains(ap.bssid), forBSSID: ap.bssid)
+                } label: {
+                    Image(systemName: monitor.preferredBSSIDs.contains(ap.bssid) ? "star.fill" : "star")
+                        .foregroundColor(monitor.preferredBSSIDs.contains(ap.bssid) ? .yellow : .secondary)
+                        .font(.system(size: 14))
                 }
+                .buttonStyle(.plain)
+                .disabled(ap.bssid.isEmpty || ap.bssid == "Unknown")
+                .help(monitor.preferredBSSIDs.contains(ap.bssid) ? "Remove preferred AP" : "Prefer this access point")
+                .accessibilityLabel(monitor.preferredBSSIDs.contains(ap.bssid) ? "Remove preferred AP" : "Prefer this access point")
             }
             
             // Signal bar with dBm label overlaid
@@ -605,12 +594,10 @@ struct APBarRow: View {
 struct SettingsSection: View {
     @ObservedObject var monitor: WiFiMonitor
     @StateObject private var loginItem = LoginItemManager()
-    @State private var roamThresholdValue: Double = 10
     @State private var pollIntervalValue: Double = 5
     @State private var scanIntervalValue: Double = 30
     @State private var scanOnWeakSignalEnabled: Bool = true
     @State private var weakSignalThresholdValue: Double = -70
-    @State private var autoRoamEnabledValue: Bool = true
     
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -626,45 +613,54 @@ struct SettingsSection: View {
             
             Divider()
 
-            Toggle(isOn: $autoRoamEnabledValue) {
-                HStack {
-                    Text("Auto-switch to better AP")
-                        .font(.caption)
-                    Text("(+\(monitor.roamThreshold)dB)")
-                        .foregroundColor(.secondary)
-                        .font(.caption)
-                }
+            Toggle(isOn: Binding(
+                get: { monitor.preferredModeEnabled },
+                set: { monitor.setPreferredModeEnabled($0) }
+            )) {
+                Text("Prefer starred APs")
+                    .font(.caption)
             }
             .toggleStyle(.switch)
             .controlSize(.small)
-            .onChange(of: autoRoamEnabledValue) { _, newValue in
-                monitor.autoRoamEnabled = newValue
-                monitor.saveSettings()
-            }
-            
+
             VStack(alignment: .leading, spacing: 4) {
                 HStack {
-                    Text("Roam threshold:")
+                    Text("Minimum preferred signal:")
                         .font(.caption)
                     Spacer()
-                    Text("+\(Int(roamThresholdValue)) dB")
+                    Text("\(monitor.preferredMinimumRSSI) dBm")
                         .font(.caption)
                         .monospacedDigit()
                         .foregroundColor(.secondary)
                 }
-                
-                Slider(value: $roamThresholdValue, in: 5...25, step: 5)
-                    .controlSize(.small)
-                    .onChange(of: roamThresholdValue) { oldValue, newValue in
-                        monitor.roamThreshold = Int(newValue)
-                        monitor.saveSettings()
-                    }
-                
-                Text("Switch AP if another is this much stronger")
+                Slider(value: Binding(
+                    get: { Double(monitor.preferredMinimumRSSI) },
+                    set: { monitor.setPreferredMinimumRSSI(Int($0)) }
+                ), in: -90 ... -40, step: 1)
+                .controlSize(.small)
+                Text("Below this signal level, an AP is no longer preferred. If none qualify, macOS manages WiFi normally.")
                     .font(.caption2)
                     .foregroundColor(.secondary)
+
+                Text("Saved preferred APs (\(monitor.preferredBSSIDs.count))")
+                    .font(.caption)
+                ForEach(monitor.preferredBSSIDs.sorted(), id: \.self) { id in
+                    HStack {
+                        Text(monitor.apNames[id] ?? id)
+                            .font(.caption2)
+                        Spacer()
+                        Button {
+                            monitor.setPreferred(false, forBSSID: id)
+                        } label: {
+                            Image(systemName: "star.fill")
+                                .foregroundColor(.yellow)
+                        }
+                        .buttonStyle(.plain)
+                        .help("Remove preferred AP")
+                    }
+                }
             }
-            
+
             Divider()
             
             VStack(alignment: .leading, spacing: 4) {
@@ -766,12 +762,10 @@ struct SettingsSection: View {
         }
         .padding(.top, 6)
         .onAppear {
-            roamThresholdValue = Double(monitor.roamThreshold)
             pollIntervalValue = Double(max(1, monitor.pollInterval))
             scanIntervalValue = Double(max(10, monitor.scanInterval))
             scanOnWeakSignalEnabled = monitor.scanOnWeakSignalEnabled
             weakSignalThresholdValue = Double(monitor.weakSignalThreshold)
-            autoRoamEnabledValue = monitor.autoRoamEnabled
         }
     }
 }
