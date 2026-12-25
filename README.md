@@ -1,17 +1,15 @@
-# AP Switcher — controlled manual association
+# AP Switcher — authentication-aware manual association
 
-This experimental build retains the connectivity safety baseline: names, starred BSSIDs, thresholds, read-only monitoring, and explicitly requested scans. Stars never initiate a connection. There are no scheduled scans, automatic association attempts, password reads, power cycles or forced disconnections.
+Experimental build: names, starred BSSIDs, thresholds, read-only monitoring, and explicitly requested scans. Stars never initiate a connection. There are no scheduled scans, automatic association attempts, retries, power cycles or forced disconnections.
 
-## Test one manual association
+## Authentication-aware connection
 
-1. Connect to WiFi normally with macOS.
-2. Select Scan APs. Within 60 seconds select Connect beside another BSSID of the current SSID.
-3. AP Switcher consumes that scan and submits at most one CoreWLAN association with a nil password. The API may not reuse saved credentials; no credential fallback is attempted.
-4. Polling and scans pause during the attempt. The app verifies the requested BSSID twice within a five-second observation window after the call returns. If the local IPv4 default gateway responds before the switch, optional interface-bound ICMP probes measure sampled interruptions and post-switch reachability. This is not an Internet or TCP continuity test.
-5. The latest report is displayed under Last connection diagnostics, can be copied, and is written to the system log. A submitted attempt that fails, is cancelled or cannot be verified stops monitoring and locks out further scans and association for this process. Rejoin using macOS, and quit if necessary.
+1. Connect normally with macOS, then select Scan APs. Each AP displays advertised security. Click Connect on another BSSID of the current SSID within 60 seconds.
+2. Before any Wi-Fi mutation, check that the target advertises the current security type. WPA2/WPA3 Enterprise uses the 802.1X-specific CoreWLAN association API, with username and password from the existing Wi-Fi Keychain. WPA2/WPA3 Personal uses its saved passphrase; an open network requires none. Unsupported or mismatched types abort.
+3. Credential lookup is limited to the requested SSID. It checks the user Keychain first and checks the system domain only if no item was found. macOS may ask for authorization. Denial, missing/empty credentials, expired scan or changed connection abort before association; no nil-password fallback on protected networks. No separate credential storage, logging, explicit Keychain writes or certificate trust overrides. Certificate-only and profile-managed credentials that are not exposed through these APIs are not supported in this experiment.
+4. Submit at most one association request. No polling or scans during the attempt. Verify the target BSSID twice within a five-second window after CoreWLAN returns. Optional local IPv4 gateway sampling remains available when the gateway responds before the switch. Gateway sampling does not establish Internet or TCP continuity.
+5. The diagnostic report includes security, chosen authentication API, lookup outcome (domain/status only), association duration, target verification, and sampled gateway result. It never includes credentials or raw authentication error descriptions. A submitted attempt that fails, is cancelled or cannot be verified stops monitoring and locks out scans/association for this process. Rejoin using macOS, and quit if necessary.
 
-The master switch cancels unsubmitted work but cannot cancel a synchronous CoreWLAN call that has already started. A warning appears after 10 seconds; the app never retries or starts a parallel operation. A new explicit scan is required before each successful subsequent attempt. There is no automatic preference enforcement yet.
-
-Build on macOS with `./scripts/build-and-install.sh release` after quitting the previous version. Use `swift test` to test the retained selection policy.
+Disabling monitoring prevents unsubmitted work but cannot cancel a synchronous CoreWLAN call already submitted. There is no automatic preference enforcement, and successful enterprise authentication does not guarantee seamless roaming. Build on macOS with `./scripts/build-and-install.sh release` after quitting the previous version. Use `swift test` to test security routing and the retained selection policy.
 
 MIT — see [LICENSE](LICENSE).

@@ -54,6 +54,13 @@ struct MenuBarView: View {
                 }
                 
                 HStack {
+                    Text("Security:")
+                        .foregroundColor(.secondary)
+                    Spacer()
+                    Text(monitor.currentSecurityLabel)
+                        .font(.caption)
+                }
+                HStack {
                     Text("Signal:")
                         .foregroundColor(.secondary)
                     Spacer()
@@ -202,7 +209,7 @@ struct MenuBarView: View {
                 Text(monitor.scanStatus)
                     .font(.caption2)
                     .foregroundColor(.secondary)
-                Text("Scan, then Connect beside an AP within 60 seconds. Switching may briefly interrupt WiFi.")
+                Text("Scan, then Connect within 60 seconds. Secured networks require saved WiFi credentials; macOS may ask for Keychain access. Switching can interrupt WiFi.")
                     .font(.caption2)
                     .foregroundColor(.secondary)
                 HStack(spacing: 8) {
@@ -539,6 +546,10 @@ struct APBarRow: View {
                                 .foregroundColor(.blue)
                         }
                         .buttonStyle(.plain)
+                        Text(ap.securityLabel)
+                            .font(.system(size: 8))
+                            .foregroundColor(.secondary)
+                            .lineLimit(1)
                     }
                 }
                 
@@ -548,7 +559,7 @@ struct APBarRow: View {
                     Button("Connect") { monitor.manualConnect(ap) }
                         .controlSize(.small)
                         .disabled(!monitor.canManuallyConnect(ap))
-                        .help("One manual association attempt. Scan again if unavailable.")
+                        .help("Check saved WiFi credentials, then make one manual association attempt. Scan again if unavailable.")
                 }
 
                 Button {

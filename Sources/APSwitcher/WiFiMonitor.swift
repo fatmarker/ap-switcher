@@ -10,6 +10,7 @@ class WiFiMonitor: ObservableObject {
     @Published var bssid: String = ""
     @Published var channel: Int = 0
     @Published var channelBand: String = ""
+    @Published private(set) var currentSecurityLabel = "Unknown"
     @Published var isConnected: Bool = false
     @Published var hasLocationAccess: Bool = false
     @Published var locationAuthorized: Bool = false
@@ -90,6 +91,7 @@ class WiFiMonitor: ObservableObject {
         let channel: Int
         let band: String
         let isCurrent: Bool
+        var securityLabel: String = "Unknown"
     }
     
     var signalIcon: String {
@@ -302,6 +304,7 @@ class WiFiMonitor: ObservableObject {
         channel = ch?.channelNumber ?? 0
         channelBand = ch.map { bandName(for: $0) } ?? ""
         isConnected = true
+        currentSecurityLabel = AssociationSecurity.label(for: interface.security())
         hasLocationAccess = currentSSID != nil
         ssid = currentSSID ?? "WiFi (\(channelBand))"
         bssid = currentBSSID ?? ""
@@ -311,7 +314,7 @@ class WiFiMonitor: ObservableObject {
         }
         if hasLocationAccess, !bssid.isEmpty, !availableAPs.contains(where: { $0.bssid == bssid }) {
             availableAPs.append(AccessPoint(ssid: ssid, bssid: bssid, rssi: rssi,
-                channel: channel, band: channelBand, isCurrent: true))
+                channel: channel, band: channelBand, isCurrent: true, securityLabel: currentSecurityLabel))
         }
         signalHistory.append(SignalSample(date: Date(), rssi: rssi, noise: noiseLevel))
         if signalHistory.count > maxHistorySamples {
@@ -329,6 +332,7 @@ class WiFiMonitor: ObservableObject {
         noiseLevel = 0
         channel = 0
         channelBand = ""
+        currentSecurityLabel = "Unknown"
         clearScanResults()
         scanStatus = "Not connected. Rejoin WiFi using macOS."
     }
@@ -370,7 +374,8 @@ class WiFiMonitor: ObservableObject {
                     let ch = network.wlanChannel
                     let ap = AccessPoint(ssid: capturedSSID, bssid: id,
                         rssi: network.rssiValue, channel: ch?.channelNumber ?? 0,
-                        band: ch.map { self.bandName(for: $0) } ?? "?", isCurrent: false)
+                        band: ch.map { self.bandName(for: $0) } ?? "?", isCurrent: false,
+                        securityLabel: AssociationSecurity.advertisedLabel(for: network))
                     if let existing = byBSSID[id], existing.rssi >= ap.rssi { continue }
                     byBSSID[id] = ap
                     networksByBSSID[id] = network
@@ -393,7 +398,8 @@ class WiFiMonitor: ObservableObject {
                     self.completedScanAt = scanCompleted
                     if !self.availableAPs.contains(where: { $0.bssid == self.bssid }), !self.bssid.isEmpty {
                         self.availableAPs.append(AccessPoint(ssid: self.ssid, bssid: self.bssid,
-                            rssi: self.signalStrength, channel: self.channel, band: self.channelBand, isCurrent: true))
+                            rssi: self.signalStrength, channel: self.channel, band: self.channelBand, isCurrent: true,
+                            securityLabel: self.currentSecurityLabel))
                     }
                     self.refreshCurrentAPFlag()
                     let sorted = self.availableAPs.sorted { $0.rssi > $1.rssi }
@@ -439,7 +445,8 @@ class WiFiMonitor: ObservableObject {
               let interface = wifiClient.interface(),
               let interfaceName = interface.interfaceName,
               let network = scannedNetworks[ap.bssid],
-              network.bssid == ap.bssid, network.ssid == originalSSID else {
+              network.bssid == ap.bssid, network.ssid == originalSSID,
+              let scanCompleted = completedScanAt else {
             associationStatus = "Connection changed. Scan again before trying."
             return
         }
@@ -450,18 +457,19 @@ class WiFiMonitor: ObservableObject {
         // Consume scan results: each manual attempt requires a new explicit scan.
         scannedNetworks = [:]
         completedScanAt = nil
-        associationStatus = "One manual association in progress…"
+        associationStatus = "Checking security and saved WiFi credentials…"
         lastAssociationReport = ""
         let target = ap.bssid
         DispatchQueue.main.asyncAfter(deadline: .now() + 10) { [weak self] in
             guard let self = self, self.associationAttempt === attempt else { return }
-            self.associationStatus = "Still waiting for CoreWLAN. No retry will be made. Quit AP Switcher if WiFi cannot recover."
+            self.associationStatus = "Still waiting for credential authorization or CoreWLAN. No retry will be made. Quit AP Switcher if WiFi cannot recover."
         }
 
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self = self else { return }
             let probe = GatewayProbe(interfaceName: interfaceName)
-            let baseline = probe.prepare()
+            var baseline = "not started"
+            var authenticationReport = "not checked"
             var errorText: String?
             var verified = false
             var invoked = false
@@ -469,21 +477,49 @@ class WiFiMonitor: ObservableObject {
             var targetDuration: TimeInterval?
             var actual: String?
             let start = ProcessInfo.processInfo.systemUptime
-            // Revalidate the live link immediately before submitting the request.
-            if !attempt.isCancelled,
-               interface.ssid() == originalSSID, interface.bssid() == originalBSSID,
-               attempt.beginOnce() {
+            // Credential lookup is read-only and happens before any WiFi mutation.
+            // Keep credential material scoped to this block; never publish or log it.
+            do {
+                guard !attempt.isCancelled,
+                      interface.ssid() == originalSSID, interface.bssid() == originalBSSID else {
+                    throw AssociationPreflightError("Original connection changed or monitoring disabled.")
+                }
+                let security = interface.security()
+                authenticationReport = "Current: \(AssociationSecurity.label(for: security)); target: \(AssociationSecurity.advertisedLabel(for: network))"
+                let authentication = try AssociationAuthentication.prepare(
+                    currentSecurity: security, target: network,
+                    cancelled: { attempt.isCancelled }
+                )
+                authenticationReport += "; \(authentication.reportLabel)"
+                guard !attempt.isCancelled,
+                      ProcessInfo.processInfo.systemUptime - scanCompleted <= self.scanLifetime,
+                      interface.ssid() == originalSSID, interface.bssid() == originalBSSID,
+                      interface.security() == security else {
+                    throw AssociationPreflightError("Connection changed, scan expired or monitoring disabled during credential check. Scan again.")
+                }
+                baseline = probe.prepare()
+                // Recheck after the optional gateway baseline and any permission prompt.
+                guard !attempt.isCancelled,
+                      ProcessInfo.processInfo.systemUptime - scanCompleted <= self.scanLifetime,
+                      interface.ssid() == originalSSID, interface.bssid() == originalBSSID,
+                      interface.security() == security, attempt.beginOnce() else {
+                    throw AssociationPreflightError("Connection changed, scan expired or monitoring disabled before submission. Scan again.")
+                }
                 invoked = true
+                DispatchQueue.main.async {
+                    guard self.associationAttempt === attempt, !attempt.isCancelled else { return }
+                    self.associationStatus = "One authentication-aware association in progress…"
+                }
                 probe.start()
                 let apiStart = ProcessInfo.processInfo.systemUptime
                 do {
-                    try interface.associate(to: network, password: nil)
+                    try authentication.associate(interface: interface, target: network)
                 } catch {
+                    // Error descriptions may contain credential or identity information.
                     let ns = error as NSError
-                    errorText = "\(ns.domain) (\(ns.code)): \(ns.localizedDescription)"
+                    errorText = "CoreWLAN error \(ns.domain) (\(ns.code))"
                 }
                 apiDuration = ProcessInfo.processInfo.systemUptime - apiStart
-                // Do not retry. Observe the actual target only, with a bounded observation window.
                 if errorText == nil && !attempt.isCancelled {
                     let deadline = ProcessInfo.processInfo.systemUptime + 5
                     var consecutive = 0
@@ -500,11 +536,13 @@ class WiFiMonitor: ObservableObject {
                         Thread.sleep(forTimeInterval: 0.25)
                     }
                 }
-            } else {
-                errorText = "Not submitted: monitoring disabled or original connection changed."
+            } catch let failure as AssociationPreflightError {
+                errorText = "Not submitted: \(failure.message)"
+            } catch {
+                errorText = "Not submitted: authentication preflight failed."
             }
             // Stop probing even if the request was cancelled or failed.
-            let measurement = probe.finish()
+            let measurement = invoked ? probe.finish() : GatewayProbe.Result(postReachable: nil, summary: "outage not measured; no association submitted")
             let cancelled = attempt.isCancelled
             if !cancelled && invoked && errorText == nil {
                 actual = interface.bssid()
@@ -518,10 +556,11 @@ class WiFiMonitor: ObservableObject {
                 "Time: \(ISO8601DateFormatter().string(from: Date()))",
                 "From: \(originalBSSID) · Requested: \(target)",
                 "Observed: \(actual ?? "not verified")",
+                "Authentication: \(authenticationReport)",
                 "CoreWLAN: \(apiText) · Target verification: \(targetText)",
                 "Observation: \(String(format: "%.0f ms", elapsed * 1000))",
                 "Gateway: \(baseline); \(measurement.summary)",
-                "Outcome: \(success ? "Target verified" : (cancelled ? "Cancelled / monitoring disabled" : (errorText ?? "Target or gateway not verified")))"
+                "Outcome: \(success ? (measurement.postReachable == true ? "Target and gateway verified" : "Target verified; gateway not measured") : (cancelled ? "Cancelled / monitoring disabled" : (errorText ?? "Target or gateway not verified")))"
             ].joined(separator: "\n")
             NSLog("%@", report)
             DispatchQueue.main.async {
@@ -534,14 +573,16 @@ class WiFiMonitor: ObservableObject {
                     self.roamHistory.insert(RoamEvent(date: Date(), fromBSSID: originalBSSID,
                         toBSSID: target, signalBefore: originalRSSI, signalAfter: self.signalStrength), at: 0)
                     self.roamHistory = Array(self.roamHistory.prefix(20))
-                    self.associationStatus = "Target verified. macOS remains in control. Scan again for another attempt."
+                    self.associationStatus = measurement.postReachable == true
+                        ? "Target and gateway verified. Scan again for another attempt."
+                        : "Target BSSID verified; gateway measurement unavailable. Check connectivity before another attempt."
                 } else if invoked {
                     // Fail closed: no further scans or associations in this process.
                     self.associationLockedOut = true
                     self.setMonitoringEnabled(false)
                     self.associationStatus = "Association failed or was interrupted. Monitoring stopped. Rejoin using macOS; quit if needed."
                 } else {
-                    self.associationStatus = "No association submitted. Scan again if needed."
+                    self.associationStatus = errorText ?? "No association submitted. Scan again if needed."
                     self.checkWiFi()
                 }
             }
@@ -557,7 +598,8 @@ class WiFiMonitor: ObservableObject {
                 rssi: ap.bssid == currentBSSID ? signalStrength : ap.rssi,
                 channel: ap.channel,
                 band: ap.band,
-                isCurrent: ap.bssid == currentBSSID
+                isCurrent: ap.bssid == currentBSSID,
+                securityLabel: ap.bssid == currentBSSID ? currentSecurityLabel : ap.securityLabel
             )
         }
     }
