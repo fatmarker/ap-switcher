@@ -28,6 +28,8 @@ class WiFiMonitor: ObservableObject {
     @Published private(set) var forcedAvailabilityStatus = "Connect to WiFi to check runtime support."
     @Published private(set) var associationStatus = "CoreWiFi dry run only. No association will be submitted."
     @Published private(set) var lastAssociationReport = ""
+    @Published private(set) var passiveRecordingActive = false
+    @Published private(set) var passiveRecordingStatus = "Record a naturally occurring macOS roam without connecting or scanning."
     @Published private(set) var preferredMinimumRSSI: Int = -70
     @Published var pollInterval: TimeInterval = 5
     @Published private(set) var scanStatus = "Select Scan APs to discover nearby access points."
@@ -49,6 +51,8 @@ class WiFiMonitor: ObservableObject {
     private var completedScanAt: TimeInterval?
     private let scanLifetime: TimeInterval = 60
     private var associationAttempt: ManualAssociationAttempt?
+    private var passiveRecording: PassiveRoamRecording?
+    private var effectivePollInterval: TimeInterval { passiveRecordingActive ? 1 : max(1, pollInterval) }
     
     private struct DifferentialSnapshot {
         let date: Date
@@ -62,7 +66,7 @@ class WiFiMonitor: ObservableObject {
     private var differentialSnapshot: DifferentialSnapshot?
     
     var maxHistorySamples: Int {
-        max(1, Int(historyWindow / max(1, pollInterval)))
+        max(1, Int(historyWindow / effectivePollInterval))
     }
 
     var appBuildInfo: String {
@@ -237,6 +241,7 @@ class WiFiMonitor: ObservableObject {
     }
 
     func stopMonitoring() {
+        finishPassiveRecording(reason: "Monitoring disabled", readNativeHistory: false, restoreTimer: false)
         timer?.invalidate()
         timer = nil
         scanGeneration &+= 1
@@ -246,6 +251,7 @@ class WiFiMonitor: ObservableObject {
     }
 
     func pauseTimers() {
+        finishPassiveRecording(reason: "Monitoring paused", readNativeHistory: false, restoreTimer: false)
         timersPaused = true
         scanGeneration &+= 1
         timer?.invalidate()
@@ -264,7 +270,7 @@ class WiFiMonitor: ObservableObject {
     private func rescheduleTimers() {
         guard monitoringEnabled, !timersPaused, !associationLockedOut else { return }
         timer?.invalidate()
-        timer = Timer.scheduledTimer(withTimeInterval: max(1, pollInterval), repeats: true) { [weak self] _ in
+        timer = Timer.scheduledTimer(withTimeInterval: effectivePollInterval, repeats: true) { [weak self] _ in
             self?.checkWiFi()
         }
     }
@@ -330,6 +336,8 @@ class WiFiMonitor: ObservableObject {
             signalHistory.removeFirst(signalHistory.count - maxHistorySamples)
         }
         refreshCurrentAPFlag()
+        recordPassiveSample(interfaceName: interface.interfaceName, ssid: currentSSID,
+                            bssid: currentBSSID, channel: channel, rssi: rssi, connected: true)
     }
 
     private func resetConnection(_ label: String) {
@@ -345,6 +353,73 @@ class WiFiMonitor: ObservableObject {
         forcedAvailabilityStatus = "Connect to WiFi to check runtime support."
         clearScanResults()
         scanStatus = "Not connected. Rejoin WiFi using macOS."
+        recordPassiveSample(interfaceName: nil, ssid: nil, bssid: nil,
+                            channel: nil, rssi: nil, connected: false)
+    }
+
+    var canStartPassiveRecording: Bool {
+        monitoringEnabled && !timersPaused && !scanInFlight && !isRoaming &&
+        !associationLockedOut && !passiveRecordingActive && isConnected &&
+        hasLocationAccess && !bssid.isEmpty
+    }
+
+    func startPassiveRecording() {
+        guard canStartPassiveRecording else { return }
+        checkWiFi()
+        guard canStartPassiveRecording, let interface = wifiClient.interface(),
+              let name = interface.interfaceName, let bytes = interface.ssidData(),
+              !bytes.isEmpty, interface.ssid() == ssid, interface.bssid() == bssid else {
+            passiveRecordingStatus = "Connection changed or identity unavailable. Try again."
+            return
+        }
+        // Use the existing poll loop, never start an additional scanner or
+        // change the configured polling preference. Clear stale connect targets.
+        clearScanResults()
+        scanStatus = "Scanning and association disabled while recording."
+        setCoreWiFiDryRunEnabled(true)
+        passiveRecording = PassiveRoamRecording(interfaceName: name, ssid: ssid, ssidData: bytes)
+        passiveRecordingActive = true
+        passiveRecordingStatus = "Recording at approximately one-second intervals. Walk normally, then Stop recording."
+        rescheduleTimers()
+        checkWiFi()
+    }
+
+    func stopPassiveRecording() {
+        guard passiveRecordingActive else { return }
+        checkWiFi()
+        finishPassiveRecording(reason: "Stopped by user", readNativeHistory: true, restoreTimer: true)
+    }
+
+    private func recordPassiveSample(interfaceName: String?, ssid: String?, bssid: String?,
+                                     channel: Int?, rssi: Int?, connected: Bool) {
+        guard var recording = passiveRecording else { return }
+        recording.append(interfaceName: interfaceName, ssid: ssid, bssid: bssid,
+                         channel: channel, rssi: rssi, connected: connected)
+        passiveRecording = recording
+        if recording.isFull {
+            finishPassiveRecording(reason: "Sample limit reached", readNativeHistory: true, restoreTimer: true)
+        }
+    }
+
+    private func finishPassiveRecording(reason: String, readNativeHistory: Bool, restoreTimer: Bool) {
+        guard let recording = passiveRecording else { return }
+        let end = Date()
+        passiveRecording = nil
+        passiveRecordingActive = false
+        // Query history only at a session boundary, on the same thread as
+        // ordinary CoreWLAN polling. No concurrent scan or live association.
+        var history = "Native roam history not queried (monitoring paused/stopped)."
+        if readNativeHistory {
+            if let interface = wifiClient.interface(), interface.interfaceName == recording.interfaceName {
+                history = APSWReadNativeRoamHistory(interface, recording.ssidData, recording.startedAt, end)
+            } else {
+                history = "Native roam history unavailable: original interface not available."
+            }
+        }
+        lastAssociationReport = recording.report(endedAt: end, reason: reason, nativeHistory: history)
+        passiveRecordingStatus = "Recording finished. Copy diagnostics to export the samples and native history."
+        scanStatus = "Select Scan APs to discover nearby access points."
+        if restoreTimer { rescheduleTimers() }
     }
 
     private func bandName(for channel: CWChannel) -> String {
@@ -358,7 +433,8 @@ class WiFiMonitor: ObservableObject {
 
     /// Only called by the explicit Scan APs button. No association is performed.
     func scanForAPs() {
-        guard monitoringEnabled, !timersPaused, !scanInFlight, !isRoaming, !associationLockedOut else { return }
+        guard monitoringEnabled, !timersPaused, !scanInFlight, !isRoaming, !associationLockedOut,
+              !passiveRecordingActive else { return }
         checkWiFi()
         guard isConnected, hasLocationAccess, !bssid.isEmpty,
               let interface = wifiClient.interface(),
@@ -434,13 +510,13 @@ class WiFiMonitor: ObservableObject {
 
     // Experimental mode is intentionally not persisted across app launches.
     func setForceBSSIDEnabled(_ enabled: Bool) {
-        guard !coreWiFiDryRunEnabled, !directCoreWiFiEnabled, !nativeEAPOLEnabled, !isRoaming, !scanInFlight, !associationLockedOut else { return }
+        guard !coreWiFiDryRunEnabled, !directCoreWiFiEnabled, !nativeEAPOLEnabled, !isRoaming, !scanInFlight, !associationLockedOut, !passiveRecordingActive else { return }
         forceBSSIDEnabled = enabled
     }
 
     // Default to the non-associating experiment on every launch.
     func setCoreWiFiDryRunEnabled(_ enabled: Bool) {
-        guard !isRoaming, !scanInFlight, !associationLockedOut else { return }
+        guard !isRoaming, !scanInFlight, !associationLockedOut, !passiveRecordingActive else { return }
         coreWiFiDryRunEnabled = enabled
         if enabled {
             forceBSSIDEnabled = false
@@ -453,7 +529,7 @@ class WiFiMonitor: ObservableObject {
     }
 
     func setDirectCoreWiFiEnabled(_ enabled: Bool) {
-        guard !coreWiFiDryRunEnabled, !isRoaming, !scanInFlight, !associationLockedOut else { return }
+        guard !coreWiFiDryRunEnabled, !isRoaming, !scanInFlight, !associationLockedOut, !passiveRecordingActive else { return }
         directCoreWiFiEnabled = enabled
         if enabled {
             forceBSSIDEnabled = false
@@ -465,7 +541,7 @@ class WiFiMonitor: ObservableObject {
     }
 
     func setNativeEAPOLEnabled(_ enabled: Bool) {
-        guard !coreWiFiDryRunEnabled, !isRoaming, !scanInFlight, !associationLockedOut else { return }
+        guard !coreWiFiDryRunEnabled, !isRoaming, !scanInFlight, !associationLockedOut, !passiveRecordingActive else { return }
         nativeEAPOLEnabled = enabled
         if enabled {
             forceBSSIDEnabled = false
@@ -479,7 +555,7 @@ class WiFiMonitor: ObservableObject {
     /// Eligibility is checked again after the user presses Connect.
     func canManuallyConnect(_ ap: AccessPoint) -> Bool {
         guard monitoringEnabled, !timersPaused, !scanInFlight, !isRoaming,
-              !associationLockedOut, isConnected, hasLocationAccess, !bssid.isEmpty,
+              !associationLockedOut, !passiveRecordingActive, isConnected, hasLocationAccess, !bssid.isEmpty,
               ap.ssid == ssid, ap.bssid != bssid, scannedNetworks[ap.bssid] != nil,
               let completed = completedScanAt else { return false }
         return ProcessInfo.processInfo.systemUptime - completed <= scanLifetime
@@ -811,7 +887,7 @@ class WiFiMonitor: ObservableObject {
                 "Authentication: \(authenticationReport)",
                 "Association API: \(apiText) · Target verification: \(targetText)",
                 "Direct preparation: \(directReport)",
-                "Native EAPOL preparation: \(eapolReport)",
+                "Native EAPOL local preparation (not the live submission): \(eapolReport.replacingOccurrences(of: "No association submitted;", with: "This preflight submitted no association;"))",
                 "Native status BEFORE (cached; may be stale): \(nativeBefore)",
                 "Native status AFTER (cached; compare timestamps): \(nativeAfter)",
                 "Observation: \(String(format: "%.0f ms", elapsed * 1000))",

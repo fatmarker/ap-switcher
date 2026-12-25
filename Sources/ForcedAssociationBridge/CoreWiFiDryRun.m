@@ -612,3 +612,62 @@ NSString *APSWReadCoreWiFiStatus(NSObject *interface) {
     }
     return [lines componentsJoinedByString:@"\n"];
 }
+
+// Native CoreWLAN roam history is independent of the cached CoreWiFi status.
+// Call only after explicit passive recording, filter to the selected SSID
+// and time window, and never describe arbitrary native objects.
+NSString *APSWReadNativeRoamHistory(NSObject *interface, NSData *expectedSSID,
+                                    NSDate *startedAt, NSDate *endedAt) {
+    NSMutableArray<NSString *> *lines = [NSMutableArray array];
+    @try {
+        id history = APSWGetObject(interface, @"roamHistory");
+        if ([history isKindOfClass:NSOrderedSet.class]) history = [history array];
+        if (![history isKindOfClass:NSArray.class])
+            return @"Native roam history: unavailable or unexpected collection type.";
+        Class statsClass = NSClassFromString(@"CWRoamStatistics");
+        if (!statsClass) return @"Native roam history: CWRoamStatistics class unavailable.";
+        NSUInteger matched = 0, rejected = 0;
+        for (id entry in (NSArray *)history) {
+            if (![entry isKindOfClass:statsClass]) { rejected++; continue; }
+            @try {
+                if (!APSWMatchesSSID(APSWGetObject(entry, @"ssid"), expectedSSID)) continue;
+                id start = APSWGetObject(entry, @"startedAt");
+                if (![start isKindOfClass:NSDate.class]) { rejected++; continue; }
+                if ([start compare:startedAt] == NSOrderedAscending ||
+                    [start compare:endedAt] == NSOrderedDescending) continue;
+                matched++;
+                if (matched > 40) continue;
+                id finish = APSWGetObject(entry, @"endedAt");
+                NSString *duration = @"unavailable";
+                if ([finish isKindOfClass:NSDate.class]) {
+                    NSTimeInterval seconds = [finish timeIntervalSinceDate:start];
+                    if (seconds >= 0 && seconds < 86400)
+                        duration = [NSString stringWithFormat:@"%.0f ms", seconds * 1000];
+                }
+                id fromChannel = APSWGetObject(entry, @"fromChannel");
+                id toChannel = APSWGetObject(entry, @"toChannel");
+                NSInteger fromNumber = fromChannel ? APSWGetInteger(fromChannel, @"channelNumber") : 0;
+                NSInteger toNumber = toChannel ? APSWGetInteger(toChannel, @"channelNumber") : 0;
+                [lines addObject:[NSString stringWithFormat:
+                    @"start=%@; end=%@; duration=%@; from=%@ (ch %ld, %ld dBm); to=%@ (ch %ld, %ld dBm); reason=%ld; status=%ld",
+                    APSWStatusDate(entry, @"startedAt"), APSWStatusDate(entry, @"endedAt"), duration,
+                    APSWStatusBSSID(entry, @"fromBSSID"), (long)fromNumber,
+                    (long)APSWGetInteger(entry, @"fromRSSI"),
+                    APSWStatusBSSID(entry, @"toBSSID"), (long)toNumber,
+                    (long)APSWGetInteger(entry, @"toRSSI"),
+                    (long)APSWGetInteger(entry, @"reason"), (long)APSWGetInteger(entry, @"status")]];
+            } @catch (NSException *exception) {
+                rejected++;
+                [lines addObject:@"Native entry could not be decoded (details omitted)."];
+            }
+        }
+        [lines insertObject:[NSString stringWithFormat:
+            @"Native roam history: %lu total cached entries; %lu matching SSID/session start time; %lu undecodable. At most 40 matching entries shown.",
+            (unsigned long)[history count], (unsigned long)matched, (unsigned long)rejected] atIndex:0];
+        if (!matched) [lines addObject:@"No matching native roam record; this does not prove no roam occurred."];
+        [lines addObject:@"Native reason/status values are raw, not interpreted. History may be incomplete or delayed."];
+        return [lines componentsJoinedByString:@"\n"];
+    } @catch (NSException *exception) {
+        return @"Native roam history unavailable (missing/incompatible getter or exception; details omitted).";
+    }
+}

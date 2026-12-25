@@ -233,7 +233,7 @@ struct MenuBarView: View {
                 ))
                 .toggleStyle(.switch)
                 .controlSize(.small)
-                .disabled(!enabled || monitor.isRoaming || monitor.scanInFlight || monitor.associationLockedOut)
+                .disabled(!enabled || monitor.isRoaming || monitor.scanInFlight || monitor.associationLockedOut || monitor.passiveRecordingActive)
                 if monitor.coreWiFiDryRunEnabled {
                     Text("Scan, then Inspect an AP within 60 seconds. Checks local CoreWiFi parameters using dummy credentials. No connection request or Keychain access.")
                         .font(.caption2)
@@ -245,7 +245,7 @@ struct MenuBarView: View {
                 ))
                 .toggleStyle(.switch)
                 .controlSize(.small)
-                .disabled(!enabled || monitor.isRoaming || monitor.scanInFlight || monitor.associationLockedOut)
+                .disabled(!enabled || monitor.isRoaming || monitor.scanInFlight || monitor.associationLockedOut || monitor.passiveRecordingActive)
                 if monitor.nativeEAPOLEnabled {
                     Text("Enterprise only. Uses native SSID authentication reference, without explicit credentials. One request; no fallback. Do not approve unexpected certificate prompts.")
                         .font(.caption2)
@@ -257,7 +257,7 @@ struct MenuBarView: View {
                 ))
                 .toggleStyle(.switch)
                 .controlSize(.small)
-                .disabled(!enabled || monitor.isRoaming || monitor.scanInFlight || monitor.associationLockedOut)
+                .disabled(!enabled || monitor.isRoaming || monitor.scanInFlight || monitor.associationLockedOut || monitor.passiveRecordingActive)
                 if monitor.directCoreWiFiEnabled {
                     Text("One direct CoreWiFi request. Uses the existing matching enterprise profile; no fallback. May interrupt WiFi.")
                         .font(.caption2)
@@ -269,7 +269,7 @@ struct MenuBarView: View {
                 ))
                 .toggleStyle(.switch)
                 .controlSize(.small)
-                .disabled(!enabled || monitor.isRoaming || monitor.scanInFlight || monitor.associationLockedOut)
+                .disabled(!enabled || monitor.isRoaming || monitor.scanInFlight || monitor.associationLockedOut || monitor.passiveRecordingActive)
                 if monitor.forceBSSIDEnabled {
                     Text(monitor.forcedAvailabilityStatus)
                         .font(.caption2)
@@ -291,12 +291,31 @@ struct MenuBarView: View {
                         showAccessPoints = true
                         monitor.scanForAPs()
                     })
-                        .disabled(!enabled || monitor.scanInFlight || monitor.isRoaming || monitor.associationLockedOut || !monitor.isConnected || !monitor.hasLocationAccess)
+                        .disabled(!enabled || monitor.scanInFlight || monitor.isRoaming || monitor.associationLockedOut || !monitor.isConnected || !monitor.hasLocationAccess || monitor.passiveRecordingActive)
                 }
             }
             .opacity(enabled ? 1 : 0.25)
             .saturation(enabled ? 1 : 0)
             .grayscale(enabled ? 0 : 1)
+
+            Divider()
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Text("Passive roaming recorder")
+                        .font(.caption)
+                        .fontWeight(.medium)
+                    Spacer()
+                    Button(monitor.passiveRecordingActive ? "Stop recording" : "Start recording") {
+                        if monitor.passiveRecordingActive { monitor.stopPassiveRecording() }
+                        else { monitor.startPassiveRecording() }
+                    }
+                    .controlSize(.small)
+                    .disabled(!monitor.passiveRecordingActive && !monitor.canStartPassiveRecording)
+                }
+                Text(monitor.passiveRecordingStatus)
+                    .font(.caption2)
+                    .foregroundColor(.secondary)
+            }
 
             Text(monitor.associationStatus)
                 .font(.caption)

@@ -37,4 +37,7 @@ FOUNDATION_EXPORT NSString *APSWInspectNativeEAPOLReference(
 // No explicit credentials or certificate trust overrides. Nil on API success.
 FOUNDATION_EXPORT NSString * _Nullable APSWSubmitNativeEAPOLAssociation(
     NSObject *interface, NSObject *network, NSData *expectedSSID, BOOL (^gate)(void));
+// Read only timestamp-filtered roam history for the original SSID. No scans or mutations.
+FOUNDATION_EXPORT NSString *APSWReadNativeRoamHistory(NSObject *interface,
+    NSData *expectedSSID, NSDate *startedAt, NSDate *endedAt);
 NS_ASSUME_NONNULL_END
