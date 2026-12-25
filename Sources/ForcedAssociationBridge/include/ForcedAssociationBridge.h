@@ -14,4 +14,19 @@ FOUNDATION_EXPORT NSString * _Nullable APSWForceAssociate(
 FOUNDATION_EXPORT NSString *APSWInspectCoreWiFiParameters(
     NSObject *interface, NSObject *network, NSString *expectedInterfaceName,
     NSString *expectedBSSID, NSData *expectedSSID, BOOL enterprise, BOOL personal);
+// Opaque, single-use local preparation. No credentials in its report.
+@interface APSWCoreWiFiPreparation : NSObject
+@property(nonatomic, readonly) BOOL ready;
+@property(nonatomic, copy, readonly) NSString *report;
+@end
+FOUNDATION_EXPORT APSWCoreWiFiPreparation *APSWPrepareCoreWiFiAssociation(
+    NSObject *interface, NSObject *network, NSString *expectedInterfaceName,
+    NSString *expectedBSSID, NSData *expectedSSID, BOOL enterprise, BOOL personal,
+    NSString * _Nullable username, NSString * _Nullable password);
+// Calls the gate immediately before submission; false means no submission.
+// A non-nil return is a sanitized failure. Never retries or falls back.
+FOUNDATION_EXPORT NSString * _Nullable APSWSubmitCoreWiFiAssociation(
+    APSWCoreWiFiPreparation *prepared, BOOL (^gate)(void));
+// Whitelisted native status fields only, never profile or credential descriptions.
+FOUNDATION_EXPORT NSString *APSWReadCoreWiFiStatus(NSObject *interface);
 NS_ASSUME_NONNULL_END

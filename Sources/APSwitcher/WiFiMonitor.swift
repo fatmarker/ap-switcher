@@ -23,6 +23,7 @@ class WiFiMonitor: ObservableObject {
     @Published private(set) var associationLockedOut = false
     @Published private(set) var forceBSSIDEnabled = false
     @Published private(set) var coreWiFiDryRunEnabled = true
+    @Published private(set) var directCoreWiFiEnabled = false
     @Published private(set) var forcedAvailabilityStatus = "Connect to WiFi to check runtime support."
     @Published private(set) var associationStatus = "CoreWiFi dry run only. No association will be submitted."
     @Published private(set) var lastAssociationReport = ""
@@ -432,7 +433,7 @@ class WiFiMonitor: ObservableObject {
 
     // Experimental mode is intentionally not persisted across app launches.
     func setForceBSSIDEnabled(_ enabled: Bool) {
-        guard !coreWiFiDryRunEnabled, !isRoaming, !scanInFlight, !associationLockedOut else { return }
+        guard !coreWiFiDryRunEnabled, !directCoreWiFiEnabled, !isRoaming, !scanInFlight, !associationLockedOut else { return }
         forceBSSIDEnabled = enabled
     }
 
@@ -440,9 +441,21 @@ class WiFiMonitor: ObservableObject {
     func setCoreWiFiDryRunEnabled(_ enabled: Bool) {
         guard !isRoaming, !scanInFlight, !associationLockedOut else { return }
         coreWiFiDryRunEnabled = enabled
-        if enabled { forceBSSIDEnabled = false }
+        if enabled {
+            forceBSSIDEnabled = false
+            directCoreWiFiEnabled = false
+        }
         associationStatus = enabled
             ? "CoreWiFi dry run only. No association will be submitted."
+            : "Live manual association enabled. Switching may interrupt WiFi."
+    }
+
+    func setDirectCoreWiFiEnabled(_ enabled: Bool) {
+        guard !coreWiFiDryRunEnabled, !isRoaming, !scanInFlight, !associationLockedOut else { return }
+        directCoreWiFiEnabled = enabled
+        if enabled { forceBSSIDEnabled = false }
+        associationStatus = enabled
+            ? "Experimental direct CoreWiFi selected. One explicit request only."
             : "Live manual association enabled. Switching may interrupt WiFi."
     }
 
@@ -558,6 +571,7 @@ class WiFiMonitor: ObservableObject {
         }
 
         let forceBSSID = forceBSSIDEnabled
+        let direct = directCoreWiFiEnabled
         let requestedChannel = ap.channel
         let requestedRSSI = ap.rssi
         let attempt = ManualAssociationAttempt()
@@ -582,6 +596,9 @@ class WiFiMonitor: ObservableObject {
             var lastObservation: String?
             var baseline = "not started"
             var authenticationReport = "not checked"
+            var directReport = "not applicable"
+            var nativeBefore = "not applicable"
+            var nativeAfter = "not applicable"
             var errorText: String?
             var verified = false
             var invoked = false
@@ -601,6 +618,17 @@ class WiFiMonitor: ObservableObject {
                 if forceBSSID, let reason = AssociationAuthentication.forcedAvailability(interface: interface, security: security) {
                     throw AssociationPreflightError("Forced BSSID unavailable: \(reason) No fallback was attempted.")
                 }
+                if direct {
+                    guard let ssidData = network.ssidData, !ssidData.isEmpty else {
+                        throw AssociationPreflightError("Missing target SSID data.")
+                    }
+                    let kind = AssociationSecurity.kind(for: security)
+                    directReport = APSWInspectCoreWiFiParameters(interface, network, interfaceName,
+                        target, ssidData, kind == .enterprise, kind == .personal)
+                    guard kind != .unsupported, directReport.hasPrefix("PASS:") else {
+                        throw AssociationPreflightError("Direct CoreWiFi dry-run preflight failed. See diagnostics.")
+                    }
+                }
                 let authentication = try AssociationAuthentication.prepare(
                     currentSecurity: security, target: network,
                     cancelled: { attempt.isCancelled }
@@ -612,33 +640,61 @@ class WiFiMonitor: ObservableObject {
                       interface.security() == security else {
                     throw AssociationPreflightError("Connection changed, scan expired or monitoring disabled during credential check. Scan again.")
                 }
+                var prepared: APSWCoreWiFiPreparation?
+                if direct {
+                    let local = try authentication.prepareDirectCoreWiFi(interface: interface,
+                        target: network, interfaceName: interfaceName, bssid: target)
+                    directReport = local.report
+                    guard local.ready else {
+                        throw AssociationPreflightError("Direct CoreWiFi local preparation failed. See diagnostics.")
+                    }
+                    prepared = local
+                    nativeBefore = APSWReadCoreWiFiStatus(interface)
+                }
                 baseline = probe.prepare()
                 events.start(client: self.wifiClient)
                 if forceBSSID, let reason = AssociationAuthentication.forcedAvailability(interface: interface, security: security) {
                     throw AssociationPreflightError("Forced BSSID unavailable: \(reason) No fallback was attempted.")
                 }
-                // Recheck after the optional gateway baseline and any permission prompt.
-                guard !attempt.isCancelled,
-                      ProcessInfo.processInfo.systemUptime - scanCompleted <= self.scanLifetime,
-                      interface.ssid() == originalSSID, interface.bssid() == originalBSSID,
-                      interface.security() == security, attempt.beginOnce() else {
-                    throw AssociationPreflightError("Connection changed, scan expired or monitoring disabled before submission. Scan again.")
+                // The gate is called by the bridge immediately before invocation,
+                // or by the existing public/forced path. No preflight failure
+                // is counted as a submitted association.
+                var apiStart = ProcessInfo.processInfo.systemUptime
+                let submitGate: () -> Bool = {
+                    guard !attempt.isCancelled,
+                          ProcessInfo.processInfo.systemUptime - scanCompleted <= self.scanLifetime,
+                          interface.ssid() == originalSSID, interface.bssid() == originalBSSID,
+                          interface.security() == security, attempt.beginOnce() else { return false }
+                    invoked = true
+                    DispatchQueue.main.async {
+                        guard self.associationAttempt === attempt, !attempt.isCancelled else { return }
+                        self.associationStatus = direct ? "One direct CoreWiFi association in progress…"
+                            : (forceBSSID ? "One forced BSSID association in progress…" : "One public API association in progress…")
+                    }
+                    probe.start()
+                    apiStart = ProcessInfo.processInfo.systemUptime
+                    return true
                 }
-                invoked = true
-                DispatchQueue.main.async {
-                    guard self.associationAttempt === attempt, !attempt.isCancelled else { return }
-                    self.associationStatus = forceBSSID ? "One forced BSSID association in progress…" : "One public API association in progress…"
-                }
-                probe.start()
-                let apiStart = ProcessInfo.processInfo.systemUptime
-                do {
-                    try authentication.associate(interface: interface, target: network, forceBSSID: forceBSSID)
-                } catch let failure as AssociationPreflightError {
-                    errorText = failure.message
-                } catch {
-                    // Error descriptions may contain credential or identity information.
-                    let ns = error as NSError
-                    errorText = "CoreWLAN error \(ns.domain) (\(ns.code))"
+                if direct {
+                    guard let prepared = prepared else {
+                        throw AssociationPreflightError("Direct CoreWiFi preparation missing.")
+                    }
+                    errorText = APSWSubmitCoreWiFiAssociation(prepared, submitGate)
+                    if !invoked {
+                        throw AssociationPreflightError(errorText ?? "Direct CoreWiFi request not submitted.")
+                    }
+                } else {
+                    guard submitGate() else {
+                        throw AssociationPreflightError("Connection changed, scan expired or monitoring disabled before submission. Scan again.")
+                    }
+                    do {
+                        try authentication.associate(interface: interface, target: network, forceBSSID: forceBSSID)
+                    } catch let failure as AssociationPreflightError {
+                        errorText = failure.message
+                    } catch {
+                        let ns = error as NSError
+                        errorText = "CoreWLAN error \(ns.domain) (\(ns.code))"
+                    }
                 }
                 apiDuration = ProcessInfo.processInfo.systemUptime - apiStart
                 if errorText == nil && !attempt.isCancelled {
@@ -670,6 +726,7 @@ class WiFiMonitor: ObservableObject {
             // Stop probing even if the request was cancelled or failed.
             let measurement = invoked ? probe.finish() : GatewayProbe.Result(postReachable: nil, summary: "outage not measured; no association submitted")
             let eventReport = events.finish(client: self.wifiClient)
+            if direct && invoked { nativeAfter = APSWReadCoreWiFiStatus(interface) }
             let cancelled = attempt.isCancelled
             if !cancelled && invoked {
                 actual = interface.bssid()
@@ -682,11 +739,14 @@ class WiFiMonitor: ObservableObject {
             let report = [
                 "Time: \(ISO8601DateFormatter().string(from: Date()))",
                 "OS: \(ProcessInfo.processInfo.operatingSystemVersionString)",
-                "Mode: \(forceBSSID ? "Forced BSSID (private API; forceBSSID=true, remember=false)" : "Public association API")",
+                "Mode: \(direct ? "Direct CoreWiFi (forceBSSID=true, findAndJoinNetwork=false, remember=false)" : (forceBSSID ? "Forced BSSID (private API; forceBSSID=true, remember=false)" : "Public association API"))",
                 "From: \(originalBSSID) · Requested: \(target) (Ch \(requestedChannel), \(requestedRSSI) dBm at scan)",
                 "Observed: \(actual ?? "not verified")",
                 "Authentication: \(authenticationReport)",
-                "CoreWLAN: \(apiText) · Target verification: \(targetText)",
+                "Association API: \(apiText) · Target verification: \(targetText)",
+                "Direct preparation: \(directReport)",
+                "Native status BEFORE (cached; may be stale): \(nativeBefore)",
+                "Native status AFTER (cached; compare timestamps): \(nativeAfter)",
                 "Observation: \(String(format: "%.0f ms", elapsed * 1000))",
                 "Gateway: \(baseline); \(measurement.summary)",
                 "Post-call BSSID samples: \(observations.isEmpty ? "none" : observations.joined(separator: "; "))",

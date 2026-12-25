@@ -221,6 +221,18 @@ struct MenuBarView: View {
                         .font(.caption2)
                         .foregroundColor(.secondary)
                 } else {
+                Toggle("Direct CoreWiFi (experimental)", isOn: Binding(
+                    get: { monitor.directCoreWiFiEnabled },
+                    set: { monitor.setDirectCoreWiFiEnabled($0) }
+                ))
+                .toggleStyle(.switch)
+                .controlSize(.small)
+                .disabled(!enabled || monitor.isRoaming || monitor.scanInFlight || monitor.associationLockedOut)
+                if monitor.directCoreWiFiEnabled {
+                    Text("One direct CoreWiFi request. Uses the existing matching enterprise profile; no fallback. May interrupt WiFi.")
+                        .font(.caption2)
+                        .foregroundColor(.secondary)
+                } else {
                 Toggle("Force BSSID (experimental)", isOn: Binding(
                     get: { monitor.forceBSSIDEnabled },
                     set: { monitor.setForceBSSIDEnabled($0) }
@@ -235,6 +247,7 @@ struct MenuBarView: View {
                     Text("Uses an undocumented macOS method, with no public-API fallback. Switching may interrupt WiFi. Resets on restart.")
                         .font(.caption2)
                         .foregroundColor(.secondary)
+                }
                 }
                 Text("Scan, then Connect within 60 seconds. Secured networks require saved WiFi credentials; macOS may ask for Keychain access. Switching can interrupt WiFi.")
                     .font(.caption2)
@@ -584,10 +597,10 @@ struct APBarRow: View {
                 Spacer()
                 
                 if !ap.isCurrent {
-                    Button(monitor.coreWiFiDryRunEnabled ? "Inspect" : (monitor.forceBSSIDEnabled ? "Force Connect" : "Connect")) { monitor.manualConnect(ap) }
+                    Button(monitor.coreWiFiDryRunEnabled ? "Inspect" : (monitor.directCoreWiFiEnabled ? "Direct Connect" : (monitor.forceBSSIDEnabled ? "Force Connect" : "Connect"))) { monitor.manualConnect(ap) }
                         .controlSize(.small)
                         .disabled(!monitor.canManuallyConnect(ap))
-                        .help(monitor.coreWiFiDryRunEnabled ? "Inspect local CoreWiFi parameters without submitting an association." : (monitor.forceBSSIDEnabled ? "One exact-BSSID request using the runtime-checked private API." : "One public association request with saved WiFi credentials."))
+                        .help(monitor.coreWiFiDryRunEnabled ? "Inspect local CoreWiFi parameters without submitting an association." : (monitor.directCoreWiFiEnabled ? "One direct CoreWiFi request using the existing network profile." : (monitor.forceBSSIDEnabled ? "One exact-BSSID request using the runtime-checked private API." : "One public association request with saved WiFi credentials.")))
                 }
 
                 Button {

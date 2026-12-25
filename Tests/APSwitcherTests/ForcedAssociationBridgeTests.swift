@@ -86,6 +86,19 @@ final class ForcedAssociationBridgeTests: XCTestCase {
         XCTAssertEqual(mock.invocationCount, 1)
     }
 
+    func testInvalidDirectPreparationNeverCallsSubmissionGate() {
+        let object = NSObject()
+        let prepared = APSWPrepareCoreWiFiAssociation(object, object, "en0",
+            "00:11:22:33:44:55", Data([65, 80]), true, false, "fixture-user", "fixture-password")
+        XCTAssertFalse(prepared.ready)
+        var gateCalls = 0
+        XCTAssertNotNil(APSWSubmitCoreWiFiAssociation(prepared) {
+            gateCalls += 1
+            return true
+        })
+        XCTAssertEqual(gateCalls, 0)
+    }
+
     func testMissingSelectorsAreRejectedWithoutInvocation() {
         let object = NSObject()
         XCTAssertNotNil(APSWForcedAssociationAvailability(object, true))

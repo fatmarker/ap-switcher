@@ -120,6 +120,21 @@ enum AssociationAuthentication {
         return APSWForcedAssociationAvailability(interface, kind == .enterprise)
     }
 
+    func prepareDirectCoreWiFi(interface: CWInterface, target: CWNetwork,
+                                interfaceName: String, bssid: String) throws -> APSWCoreWiFiPreparation {
+        guard let ssid = target.ssidData, !ssid.isEmpty else {
+            throw AssociationPreflightError("SSID data unavailable for direct CoreWiFi.")
+        }
+        switch self {
+        case .open:
+            return APSWPrepareCoreWiFiAssociation(interface, target, interfaceName, bssid, ssid, false, false, nil, nil)
+        case .personal(let password, _):
+            return APSWPrepareCoreWiFiAssociation(interface, target, interfaceName, bssid, ssid, false, true, nil, password)
+        case .enterprise(let username, let password, _):
+            return APSWPrepareCoreWiFiAssociation(interface, target, interfaceName, bssid, ssid, true, false, username, password)
+        }
+    }
+
     func associate(interface: CWInterface, target: CWNetwork, forceBSSID: Bool) throws {
         if forceBSSID {
             let failure: String?

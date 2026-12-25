@@ -92,9 +92,53 @@ static BOOL APSWScanMatches(id object, Class cls, NSString *bssid, NSData *ssid)
         APSWMatchesBSSID(APSWGetObject(object, @"BSSID"), bssid) &&
         APSWMatchesSSID(APSWGetObject(object, @"SSID"), ssid);
 }
-NSString *APSWInspectCoreWiFiParameters(NSObject *interface, NSObject *network,
+@interface APSWCoreWiFiPreparation ()
+@property(nonatomic, readwrite) BOOL ready;
+@property(nonatomic, copy, readwrite) NSString *report;
+@property(nonatomic, strong, nullable) id underlying;
+@property(nonatomic, strong, nullable) id parameters;
+@property(nonatomic, copy, nullable) NSString *targetBSSID;
+@property(nonatomic, copy, nullable) NSData *targetSSID;
+@property(nonatomic, copy, nullable) NSString *interfaceName;
+@property(nonatomic) BOOL consumed;
+@end
+@implementation APSWCoreWiFiPreparation
+#if !__has_feature(objc_arc)
+- (void)dealloc {
+    [_report release]; [_underlying release]; [_parameters release];
+    [_targetBSSID release]; [_targetSSID release]; [_interfaceName release];
+    [super dealloc];
+}
+#endif
+@end
+
+static id APSWGetObjectWithArgument(id object, NSString *name, id argument) {
+    SEL sel = NSSelectorFromString(name);
+    NSMethodSignature *sig = APSWCheck(object, sel, "@", 3, "@");
+    if (!sig || sig.methodReturnLength != sizeof(id))
+        @throw [NSException exceptionWithName:@"APSWInspection" reason:name userInfo:nil];
+    NSInvocation *inv = [NSInvocation invocationWithMethodSignature:sig];
+    inv.target = object; inv.selector = sel;
+    [inv setArgument:&argument atIndex:2];
+    [inv invoke];
+    __unsafe_unretained id value = nil;
+    [inv getReturnValue:&value];
+    return value;
+}
+static BOOL APSWProfileMatches(id profile, Class profileClass, NSData *ssid, NSString *identifier) {
+    if (!profile || !profileClass || ![profile isKindOfClass:profileClass]) return NO;
+    id actual = APSWGetObject(profile, @"identifier");
+    return [actual isKindOfClass:NSString.class] &&
+        [(NSString *)actual length] > 0 &&
+        (!identifier || [actual isEqualToString:identifier]) &&
+        APSWMatchesSSID(APSWGetObject(profile, @"SSID"), ssid) &&
+        APSWGetBool(profile, @"isEAP");
+}
+
+static APSWCoreWiFiPreparation *APSWBuildParameters(NSObject *interface, NSObject *network,
     NSString *expectedInterfaceName, NSString *expectedBSSID, NSData *expectedSSID,
-    BOOL enterprise, BOOL personal) {
+    BOOL enterprise, BOOL personal, BOOL live, NSString *username, NSString *password) {
+    APSWCoreWiFiPreparation *result = APSWNewLocalObject(APSWCoreWiFiPreparation.class);
     NSMutableArray<NSString *> *lines = [NSMutableArray array];
     NSString *stage = @"runtime class lookup";
     BOOL passed = NO;
@@ -115,7 +159,7 @@ NSString *APSWInspectCoreWiFiParameters(NSObject *interface, NSObject *network,
             if (![name isKindOfClass:NSString.class] || ![name isEqualToString:expectedInterfaceName]) break;
             [lines addObject:@"Underlying CWFInterface: exact interface name verified"];
 
-            // Only inspect the prospective association selector. Never invoke it.
+            // Only inspect the prospective association selector during preparation.
             stage = @"associateWithParameters:error: ABI";
             NSMethodSignature *sig = APSWCheck(underlying,
                 NSSelectorFromString(@"associateWithParameters:error:"), @encode(BOOL), 4, "@");
@@ -138,9 +182,12 @@ NSString *APSWInspectCoreWiFiParameters(NSObject *interface, NSObject *network,
             APSWSetBool(params, @"setRememberUponSuccessfulAssociation:", NO);
 
             stage = @"local authentication parameters";
-            // Fixed dummy values, never real credentials; never send or log them.
-            NSString *dummyUser = @"APSW-dry-run-user";
-            NSString *dummyPassword = @"APSW-dry-run-password";
+            // Dry runs use dummy values. Live preparation receives only the
+            // existing SSID's authorized saved credentials; never log them.
+            NSString *dummyUser = live ? username : @"APSW-dry-run-user";
+            NSString *dummyPassword = live ? password : @"APSW-dry-run-password";
+            if ((enterprise && (!dummyUser.length || !dummyPassword.length)) ||
+                (personal && !dummyPassword.length)) break;
             if (enterprise) {
                 id credentials = APSWNewLocalObject(credentialsClass);
                 if (![credentials isKindOfClass:credentialsClass]) break;
@@ -152,16 +199,32 @@ NSString *APSWInspectCoreWiFiParameters(NSObject *interface, NSObject *network,
                     ![APSWGetObject(stored, @"username") isEqual:dummyUser] ||
                     ![APSWGetObject(stored, @"password") isEqual:dummyPassword] ||
                     APSWGetObject(params, @"password") != nil) break;
-                [lines addObject:@"Dummy enterprise credentials: round trip verified"];
+                [lines addObject:live ? @"Saved enterprise credentials: local round trip verified" : @"Dummy enterprise credentials: round trip verified"];
             } else if (personal) {
                 APSWSetObject(params, @"setPassword:", dummyPassword);
                 if (![APSWGetObject(params, @"password") isEqual:dummyPassword] ||
                     APSWGetObject(params, @"EAPCredentials") != nil) break;
-                [lines addObject:@"Dummy personal password: round trip verified"];
+                [lines addObject:live ? @"Saved personal password: local round trip verified" : @"Dummy personal password: round trip verified"];
             } else {
                 if (APSWGetObject(params, @"password") != nil ||
                     APSWGetObject(params, @"EAPCredentials") != nil) break;
                 [lines addObject:@"Open network parameters: no credentials"];
+            }
+
+            // Preserve the OS's existing enterprise network profile, rather than
+            // constructing a new EAP profile or altering certificate settings.
+            // If identity cannot be established, fail closed before submission.
+            NSString *profileIdentifier = nil;
+            Class profileClass = NSClassFromString(@"CWFNetworkProfile");
+            if (live && enterprise) {
+                stage = @"existing enterprise profile identity";
+                id current = APSWGetObject(underlying, @"currentKnownNetworkProfile");
+                if (!APSWProfileMatches(current, profileClass, expectedSSID, nil)) break;
+                profileIdentifier = APSWGetObject(current, @"identifier");
+                id matching = APSWGetObjectWithArgument(underlying, @"knownNetworkProfileMatchingScanResult:", scan);
+                if (!APSWProfileMatches(matching, profileClass, expectedSSID, profileIdentifier)) break;
+                APSWSetObject(params, @"setKnownNetworkProfile:", current);
+                [lines addObject:@"Existing matching enterprise profile supplied unchanged; no trust overrides"];
             }
 
             // Re-read the copy of the scan result and every flag after the
@@ -176,9 +239,23 @@ NSString *APSWInspectCoreWiFiParameters(NSObject *interface, NSObject *network,
             if (!force || find || remember ||
                 !APSWScanMatches(APSWGetObject(params, @"scanResult"), scanClass, expectedBSSID, expectedSSID)) break;
             [lines addObject:@"Parameter scan result: exact BSSID and SSID retained"];
-            stage = @"local known-network profile default";
-            if (APSWGetObject(params, @"knownNetworkProfile") != nil) break;
-            [lines addObject:@"Known network profile: nil (not retrieved or modified)"];
+            stage = @"local known-network profile readback";
+            id storedProfile = APSWGetObject(params, @"knownNetworkProfile");
+            if (live && enterprise) {
+                if (!APSWProfileMatches(storedProfile, profileClass, expectedSSID, profileIdentifier) ||
+                    ![storedProfile isEqual:APSWGetObject(underlying, @"currentKnownNetworkProfile")]) break;
+                [lines addObject:@"Existing enterprise profile: copy readback verified"];
+            } else {
+                if (storedProfile != nil) break;
+                [lines addObject:@"Known network profile: nil (not retrieved or modified)"];
+            }
+            if (live) {
+                result.underlying = underlying;
+                result.parameters = params;
+                result.targetBSSID = expectedBSSID;
+                result.targetSSID = expectedSSID;
+                result.interfaceName = expectedInterfaceName;
+            }
             passed = YES;
         } while (0);
     } @catch (NSException *exception) {
@@ -188,5 +265,120 @@ NSString *APSWInspectCoreWiFiParameters(NSObject *interface, NSObject *network,
     }
     [lines insertObject:passed ? @"PASS: Local CoreWiFi preflight verified."
         : [NSString stringWithFormat:@"FAIL: %@", stage] atIndex:0];
+    result.ready = passed;
+    result.report = [lines componentsJoinedByString:@"\n"];
+    return result;
+}
+
+NSString *APSWInspectCoreWiFiParameters(NSObject *interface, NSObject *network,
+    NSString *expectedInterfaceName, NSString *expectedBSSID, NSData *expectedSSID,
+    BOOL enterprise, BOOL personal) {
+    return APSWBuildParameters(interface, network, expectedInterfaceName,
+        expectedBSSID, expectedSSID, enterprise, personal, NO, nil, nil).report;
+}
+
+APSWCoreWiFiPreparation *APSWPrepareCoreWiFiAssociation(NSObject *interface,
+    NSObject *network, NSString *expectedInterfaceName, NSString *expectedBSSID,
+    NSData *expectedSSID, BOOL enterprise, BOOL personal, NSString *username, NSString *password) {
+    return APSWBuildParameters(interface, network, expectedInterfaceName,
+        expectedBSSID, expectedSSID, enterprise, personal, YES, username, password);
+}
+
+NSString *APSWSubmitCoreWiFiAssociation(APSWCoreWiFiPreparation *prepared, BOOL (^gate)(void)) {
+    if (!prepared.ready || prepared.consumed || !prepared.parameters || !prepared.underlying)
+        return @"Direct CoreWiFi preparation is unavailable or already consumed.";
+    prepared.consumed = YES;
+    @try {
+        id underlying = prepared.underlying;
+        id params = prepared.parameters;
+        SEL sel = NSSelectorFromString(@"associateWithParameters:error:");
+        NSMethodSignature *sig = APSWCheck(underlying, sel, @encode(BOOL), 4, "@");
+        if (!sig || sig.methodReturnLength != sizeof(BOOL) ||
+            !APSWIsType([sig getArgumentTypeAtIndex:3], "^@"))
+            return @"Direct CoreWiFi association ABI changed; not submitted.";
+        if (![APSWGetObject(underlying, @"interfaceName") isEqual:prepared.interfaceName] ||
+            !APSWScanMatches(APSWGetObject(params, @"scanResult"), NSClassFromString(@"CWFScanResult"),
+                             prepared.targetBSSID, prepared.targetSSID) ||
+            !APSWGetBool(params, @"forceBSSID") || APSWGetBool(params, @"findAndJoinNetwork") ||
+            APSWGetBool(params, @"rememberUponSuccessfulAssociation"))
+            return @"Direct CoreWiFi parameters changed; not submitted.";
+        NSInvocation *inv = [NSInvocation invocationWithMethodSignature:sig];
+        inv.target = underlying; inv.selector = sel;
+        NSError *__autoreleasing error = nil;
+        NSError *__autoreleasing *errorOut = &error;
+        [inv setArgument:&params atIndex:2];
+        [inv setArgument:&errorOut atIndex:3];
+        // Last gate rechecks the live link and consumes the Swift attempt token.
+        if (!gate || !gate()) return @"Direct CoreWiFi submission cancelled or original link changed.";
+        [inv invoke];
+        BOOL success = NO;
+        [inv getReturnValue:&success];
+        if (success) return nil;
+        return error ? [NSString stringWithFormat:@"Direct CoreWiFi error %@ (%ld)", error.domain, (long)error.code]
+                     : @"Direct CoreWiFi returned false without an error.";
+    } @catch (NSException *exception) {
+        return @"Direct CoreWiFi invocation or preflight raised an Objective-C exception; no retry.";
+    } @finally {
+        prepared.parameters = nil;
+        prepared.underlying = nil;
+    }
+}
+
+static NSString *APSWStatusDate(id status, NSString *name) {
+    id date = APSWGetObject(status, name);
+    if (![date isKindOfClass:NSDate.class]) return @"unavailable";
+    NSISO8601DateFormatter *formatter = APSWNewLocalObject(NSISO8601DateFormatter.class);
+    formatter.formatOptions = NSISO8601DateFormatWithInternetDateTime | NSISO8601DateFormatWithFractionalSeconds;
+    return [formatter stringFromDate:date] ?: @"unavailable";
+}
+static NSString *APSWStatusBSSID(id object, NSString *name) {
+    id value = APSWGetObject(object, name);
+    return [value isKindOfClass:NSString.class] ? value : @"unavailable";
+}
+static NSString *APSWStatusDuration(id object, NSString *name) {
+    SEL sel = NSSelectorFromString(name);
+    NSMethodSignature *sig = APSWCheck(object, sel, "d", 2, NULL);
+    if (!sig || sig.methodReturnLength != sizeof(double)) return @"unavailable";
+    NSInvocation *inv = [NSInvocation invocationWithMethodSignature:sig];
+    inv.target = object; inv.selector = sel; [inv invoke];
+    double value = 0;
+    [inv getReturnValue:&value];
+    return value > 0 && value < 86400 ? [NSString stringWithFormat:@"%.0f ms", value * 1000] : @"unavailable";
+}
+
+NSString *APSWReadCoreWiFiStatus(NSObject *interface) {
+    NSMutableArray *lines = [NSMutableArray array];
+    @try {
+        id underlying = APSWGetObject(interface, @"corewifi");
+        if (![underlying isKindOfClass:NSClassFromString(@"CWFInterface")])
+            return @"Native status unavailable: underlying interface missing.";
+        id join = APSWGetObject(underlying, @"cachedJoinStatus");
+        if ([join isKindOfClass:NSClassFromString(@"CWFJoinStatus")]) {
+            id scan = APSWGetObject(join, @"scanResult");
+            NSString *bssid = scan ? APSWStatusBSSID(scan, @"BSSID") : @"unavailable";
+            id error = APSWGetObject(join, @"error");
+            NSString *errorText = [error isKindOfClass:NSError.class]
+                ? [NSString stringWithFormat:@"%@ (%ld)", [error domain], (long)[error code]] : @"none reported";
+            [lines addObject:[NSString stringWithFormat:
+                @"Cached join: start=%@; end=%@; scan BSSID=%@; autoJoin=%@; error=%@",
+                APSWStatusDate(join, @"startedAt"), APSWStatusDate(join, @"endedAt"),
+                bssid, APSWGetBool(join, @"isAutoJoin") ? @"yes" : @"no", errorText]];
+            [lines addObject:[NSString stringWithFormat:
+                @"Cached join timings: association=%@; authentication=%@; link=%@; IPv4 primary=%@",
+                APSWStatusDuration(join, @"durationUntilAssociationEnded"),
+                APSWStatusDuration(join, @"durationUntilAuthenticationEnded"),
+                APSWStatusDuration(join, @"durationUntilLinkUp"),
+                APSWStatusDuration(join, @"durationUntilIPv4Primary")]];
+        } else [lines addObject:@"Cached join: unavailable"];
+        id roam = APSWGetObject(underlying, @"cachedRoamStatus");
+        if ([roam isKindOfClass:NSClassFromString(@"CWFRoamStatus")]) {
+            [lines addObject:[NSString stringWithFormat:@"Cached roam: start=%@; end=%@; from=%@; to=%@; duration=%@",
+                APSWStatusDate(roam, @"startedAt"), APSWStatusDate(roam, @"endedAt"),
+                APSWStatusBSSID(roam, @"fromBSSID"), APSWStatusBSSID(roam, @"toBSSID"),
+                APSWStatusDuration(roam, @"duration")]];
+        } else [lines addObject:@"Cached roam: unavailable"];
+    } @catch (NSException *exception) {
+        [lines addObject:@"Native status inspection unavailable (exception details omitted)"];
+    }
     return [lines componentsJoinedByString:@"\n"];
 }
