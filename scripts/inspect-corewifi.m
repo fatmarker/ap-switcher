@@ -36,7 +36,7 @@ static void PrintMethods(Class cls, const char *prefix, BOOL allMethods) {
                        @"transition", @"handoff", @"8021x", @"eap", @"entitlement",
                        @"credential", @"security", @"channel", @"network", @"interface",
                        @"request", @"parameter", @"connect", @"init", @"client",
-                       @"profile", @"force", @"remember", @"reply", @"scan"];
+                       @"profile", @"force", @"remember", @"reply", @"scan", @"corewifi", @"activat"];
     for (unsigned i = 0; i < count; ++i) {
         NSString *name = NSStringFromSelector(method_getName(methods[i]));
         if (allMethods || Matches(name, terms)) {
@@ -96,7 +96,7 @@ int main(void) {
             BOOL coreWLAN = image && strstr(image, "/CoreWLAN.framework/");
             if (coreWiFi || [name hasPrefix:@"CWF"]) {
                 [inventory addObject:name];
-                if (Matches(name, terms) && !Matches(name, @[@"scan", @"hotspot", @"hostap", @"sharing", @"bonjour", @"awdl", @"ranging", @"asset", @"telemetry", @"diagnostic", @"metric", @"statistics", @"throttle", @"context", @"background", @"history"])) {
+                if ([name isEqualToString:@"CWFScanResult"] || (Matches(name, terms) && !Matches(name, @[@"scan", @"hotspot", @"hostap", @"sharing", @"bonjour", @"awdl", @"ranging", @"asset", @"telemetry", @"diagnostic", @"metric", @"statistics", @"throttle", @"context", @"background", @"history"]))) {
                     [selected addObject:name];
                 }
             } else if ([exact containsObject:name] || (coreWLAN && Matches(name, @[@"join", @"assoc", @"roam", @"parameter"]))) {

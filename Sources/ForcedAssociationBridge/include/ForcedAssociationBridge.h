@@ -10,4 +10,8 @@ FOUNDATION_EXPORT NSString * _Nullable APSWForcedAssociationAvailability(
 FOUNDATION_EXPORT NSString * _Nullable APSWForceAssociate(
     NSObject *interface, NSObject *network, NSString * _Nullable username,
     NSString * _Nullable password, BOOL enterprise);
+// Constructs local CoreWiFi parameters only. Never invokes an association method.
+FOUNDATION_EXPORT NSString *APSWInspectCoreWiFiParameters(
+    NSObject *interface, NSObject *network, NSString *expectedInterfaceName,
+    NSString *expectedBSSID, NSData *expectedSSID, BOOL enterprise, BOOL personal);
 NS_ASSUME_NONNULL_END

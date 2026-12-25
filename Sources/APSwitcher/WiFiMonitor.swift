@@ -2,6 +2,7 @@ import Foundation
 import Combine
 import CoreWLAN
 import CoreLocation
+import ForcedAssociationBridge
 
 class WiFiMonitor: ObservableObject {
     @Published var signalStrength: Int = 0
@@ -21,8 +22,9 @@ class WiFiMonitor: ObservableObject {
     @Published private(set) var isRoaming: Bool = false
     @Published private(set) var associationLockedOut = false
     @Published private(set) var forceBSSIDEnabled = false
+    @Published private(set) var coreWiFiDryRunEnabled = true
     @Published private(set) var forcedAvailabilityStatus = "Connect to WiFi to check runtime support."
-    @Published private(set) var associationStatus = "Manual connection only. No automatic switching."
+    @Published private(set) var associationStatus = "CoreWiFi dry run only. No association will be submitted."
     @Published private(set) var lastAssociationReport = ""
     @Published private(set) var preferredMinimumRSSI: Int = -70
     @Published var pollInterval: TimeInterval = 5
@@ -430,8 +432,18 @@ class WiFiMonitor: ObservableObject {
 
     // Experimental mode is intentionally not persisted across app launches.
     func setForceBSSIDEnabled(_ enabled: Bool) {
-        guard !isRoaming, !scanInFlight, !associationLockedOut else { return }
+        guard !coreWiFiDryRunEnabled, !isRoaming, !scanInFlight, !associationLockedOut else { return }
         forceBSSIDEnabled = enabled
+    }
+
+    // Default to the non-associating experiment on every launch.
+    func setCoreWiFiDryRunEnabled(_ enabled: Bool) {
+        guard !isRoaming, !scanInFlight, !associationLockedOut else { return }
+        coreWiFiDryRunEnabled = enabled
+        if enabled { forceBSSIDEnabled = false }
+        associationStatus = enabled
+            ? "CoreWiFi dry run only. No association will be submitted."
+            : "Live manual association enabled. Switching may interrupt WiFi."
     }
 
     /// Eligibility is checked again after the user presses Connect.
@@ -443,8 +455,90 @@ class WiFiMonitor: ObservableObject {
         return ProcessInfo.processInfo.systemUptime - completed <= scanLifetime
     }
 
+    /// Inspect underlying objects and construct LOCAL parameters only.
+    /// No credentials, gateway probes, association, or fallback.
+    private func inspectCoreWiFi(_ ap: AccessPoint) {
+        guard coreWiFiDryRunEnabled, canManuallyConnect(ap) else {
+            associationStatus = "Dry run not started. Scan again while connected."
+            return
+        }
+        let originalBSSID = bssid
+        let originalSSID = ssid
+        checkWiFi()
+        guard canManuallyConnect(ap), bssid == originalBSSID, ssid == originalSSID,
+              let interface = wifiClient.interface(),
+              let interfaceName = interface.interfaceName,
+              let network = scannedNetworks[ap.bssid],
+              network.bssid == ap.bssid, network.ssid == originalSSID,
+              let ssidData = network.ssidData, !ssidData.isEmpty,
+              let scanCompleted = completedScanAt else {
+            associationStatus = "Connection changed or scan data unavailable. Scan again."
+            return
+        }
+        let lifetime = scanLifetime
+        let attempt = ManualAssociationAttempt()
+        associationAttempt = attempt
+        isRoaming = true
+        scannedNetworks = [:]
+        completedScanAt = nil
+        associationStatus = "Inspecting CoreWiFi objects and local parameters only…"
+        lastAssociationReport = ""
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self = self else { return }
+            let security = interface.security()
+            let kind = AssociationSecurity.kind(for: security)
+            var details: String
+            if attempt.isCancelled || interface.ssid() != originalSSID ||
+                interface.bssid() != originalBSSID ||
+                ProcessInfo.processInfo.systemUptime - scanCompleted > lifetime {
+                details = "FAIL: Original link changed, scan expired, or dry run cancelled."
+            } else if !AssociationSecurity.permits(current: security,
+                                                   targetSupportsCurrent: network.supportsSecurity(security)) {
+                details = "FAIL: Unsupported or mismatched security."
+            } else {
+                // Dummy credentials are used only to exercise local setters/getters.
+                // This bridge has no code path that submits an association.
+                details = APSWInspectCoreWiFiParameters(interface, network, interfaceName,
+                    ap.bssid, ssidData, kind == .enterprise, kind == .personal)
+            }
+            let finalBSSID = interface.bssid()
+            let unchanged = interface.ssid() == originalSSID && finalBSSID == originalBSSID
+                && interface.security() == security
+            let passed = details.hasPrefix("PASS:") && unchanged && !attempt.isCancelled
+            let report = [
+                "Time: \(ISO8601DateFormatter().string(from: Date()))",
+                "OS: \(ProcessInfo.processInfo.operatingSystemVersionString)",
+                "Mode: CoreWiFi DRY RUN — no association submitted",
+                "Interface: \(interfaceName)",
+                "From: \(originalBSSID) · Requested: \(ap.bssid) (Ch \(ap.channel), \(ap.rssi) dBm at scan)",
+                "Security: \(AssociationSecurity.label(for: security))",
+                details,
+                "Observed after inspection: \(finalBSSID ?? "unavailable")",
+                "Original link identity unchanged at final check: \(unchanged ? "yes" : "no")",
+                "Outcome: \(passed ? "Dry-run preflight passed" : "Dry-run preflight incomplete or failed")",
+                "No Keychain lookup, real credentials, profile writes, gateway probes or association submitted."
+            ].joined(separator: "\n")
+            DispatchQueue.main.async {
+                guard self.associationAttempt === attempt else { return }
+                self.associationAttempt = nil
+                self.isRoaming = false
+                self.lastAssociationReport = report
+                self.associationStatus = passed
+                    ? "CoreWiFi dry run passed. No association submitted."
+                    : "CoreWiFi dry run did not pass. No association submitted."
+                // A failed inspection is not a failed live association.
+                // Do not disable monitoring or lock out the process.
+                self.checkWiFi()
+            }
+        }
+    }
+
     /// The ONLY association entry point. No timer, preference edit or scan calls it.
     func manualConnect(_ ap: AccessPoint) {
+        if coreWiFiDryRunEnabled {
+            inspectCoreWiFi(ap)
+            return
+        }
         guard canManuallyConnect(ap) else {
             associationStatus = "Connection not attempted. Scan again while connected."
             return

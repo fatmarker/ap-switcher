@@ -209,6 +209,18 @@ struct MenuBarView: View {
                 Text(monitor.scanStatus)
                     .font(.caption2)
                     .foregroundColor(.secondary)
+                Toggle("CoreWiFi dry run", isOn: Binding(
+                    get: { monitor.coreWiFiDryRunEnabled },
+                    set: { monitor.setCoreWiFiDryRunEnabled($0) }
+                ))
+                .toggleStyle(.switch)
+                .controlSize(.small)
+                .disabled(!enabled || monitor.isRoaming || monitor.scanInFlight || monitor.associationLockedOut)
+                if monitor.coreWiFiDryRunEnabled {
+                    Text("Scan, then Inspect an AP within 60 seconds. Checks local CoreWiFi parameters using dummy credentials. No connection request or Keychain access.")
+                        .font(.caption2)
+                        .foregroundColor(.secondary)
+                } else {
                 Toggle("Force BSSID (experimental)", isOn: Binding(
                     get: { monitor.forceBSSIDEnabled },
                     set: { monitor.setForceBSSIDEnabled($0) }
@@ -227,6 +239,7 @@ struct MenuBarView: View {
                 Text("Scan, then Connect within 60 seconds. Secured networks require saved WiFi credentials; macOS may ask for Keychain access. Switching can interrupt WiFi.")
                     .font(.caption2)
                     .foregroundColor(.secondary)
+                }
                 HStack(spacing: 8) {
                     ActionButton(title: "Scan APs", icon: "antenna.radiowaves.left.and.right", action: { monitor.scanForAPs() })
                         .disabled(!enabled || monitor.scanInFlight || monitor.isRoaming || monitor.associationLockedOut || !monitor.isConnected || !monitor.hasLocationAccess)
@@ -241,7 +254,7 @@ struct MenuBarView: View {
                 .foregroundColor(monitor.associationLockedOut ? .red : .secondary)
                 .frame(maxWidth: .infinity, alignment: .leading)
             if !monitor.lastAssociationReport.isEmpty {
-                DisclosureGroup("Last connection diagnostics") {
+                DisclosureGroup("Last diagnostics") {
                     Text(monitor.lastAssociationReport)
                         .font(.system(size: 10, design: .monospaced))
                         .textSelection(.enabled)
@@ -571,10 +584,10 @@ struct APBarRow: View {
                 Spacer()
                 
                 if !ap.isCurrent {
-                    Button(monitor.forceBSSIDEnabled ? "Force Connect" : "Connect") { monitor.manualConnect(ap) }
+                    Button(monitor.coreWiFiDryRunEnabled ? "Inspect" : (monitor.forceBSSIDEnabled ? "Force Connect" : "Connect")) { monitor.manualConnect(ap) }
                         .controlSize(.small)
                         .disabled(!monitor.canManuallyConnect(ap))
-                        .help(monitor.forceBSSIDEnabled ? "One exact-BSSID request using the runtime-checked private API." : "One public association request with saved WiFi credentials.")
+                        .help(monitor.coreWiFiDryRunEnabled ? "Inspect local CoreWiFi parameters without submitting an association." : (monitor.forceBSSIDEnabled ? "One exact-BSSID request using the runtime-checked private API." : "One public association request with saved WiFi credentials."))
                 }
 
                 Button {
