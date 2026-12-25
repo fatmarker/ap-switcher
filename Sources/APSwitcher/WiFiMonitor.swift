@@ -494,7 +494,7 @@ class WiFiMonitor: ObservableObject {
         isRoaming = true
         scannedNetworks = [:]
         completedScanAt = nil
-        associationStatus = "Inspecting CoreWiFi objects and local parameters only…"
+        associationStatus = "Inspecting CoreWiFi objects and remembered profile locally…"
         lastAssociationReport = ""
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self = self else { return }
@@ -529,7 +529,7 @@ class WiFiMonitor: ObservableObject {
                 "Observed after inspection: \(finalBSSID ?? "unavailable")",
                 "Original link identity unchanged at final check: \(unchanged ? "yes" : "no")",
                 "Outcome: \(passed ? "Dry-run preflight passed" : "Dry-run preflight incomplete or failed")",
-                "No Keychain lookup, real credentials, profile writes, gateway probes or association submitted."
+                "Profile recovery is read-only and dry-run only. No Keychain lookup, real credentials, system profile writes, gateway probes or association submitted."
             ].joined(separator: "\n")
             DispatchQueue.main.async {
                 guard self.associationAttempt === attempt else { return }

@@ -178,20 +178,26 @@ static BOOL APSWDescribeProfile(id profile, Class profileClass, NSData *ssid,
 }
 
 static id APSWInspectExistingEnterpriseProfile(id underlying, id scan, NSData *ssid,
-                                                NSMutableArray<NSString *> *lines) {
+                                                NSMutableArray<NSString *> *lines,
+                                                BOOL *bothNil) {
+    BOOL currentRead = NO, matchingRead = NO;
+    if (bothNil) *bothNil = NO;
     Class profileClass = NSClassFromString(@"CWFNetworkProfile");
     id current = nil;
     id matching = nil;
     @try {
         current = APSWGetObject(underlying, @"currentKnownNetworkProfile");
+        currentRead = YES;
     } @catch (NSException *exception) {
         [lines addObject:@"Current profile lookup: getter unavailable or raised exception"];
     }
     @try {
         matching = APSWGetObjectWithArgument(underlying, @"knownNetworkProfileMatchingScanResult:", scan);
+        matchingRead = YES;
     } @catch (NSException *exception) {
         [lines addObject:@"Target profile lookup: getter unavailable or raised exception"];
     }
+    if (bothNil) *bothNil = currentRead && matchingRead && !current && !matching;
     NSString *currentIdentifier = nil;
     NSString *matchingIdentifier = nil;
     BOOL currentOK = APSWDescribeProfile(current, profileClass, ssid, @"Current profile", lines, &currentIdentifier);
@@ -204,6 +210,139 @@ static id APSWInspectExistingEnterpriseProfile(id underlying, id scan, NSData *s
     [lines addObject:verified ? @"Enterprise profile compatibility: verified" :
                      @"Enterprise profile compatibility: NOT verified (live association remains blocked)"];
     return verified ? current : nil;
+}
+
+// Read-only recovery experiment. Only used when both native getters actually
+// returned nil, never when either getter failed or returned conflicting data.
+static NSInteger APSWGetInteger(id object, NSString *name) {
+    SEL sel = NSSelectorFromString(name);
+    NSMethodSignature *sig = APSWCheck(object, sel, @encode(NSInteger), 2, NULL);
+    if (!sig || sig.methodReturnLength != sizeof(NSInteger))
+        @throw [NSException exceptionWithName:@"APSWInspection" reason:name userInfo:nil];
+    NSInvocation *inv = [NSInvocation invocationWithMethodSignature:sig];
+    inv.target = object; inv.selector = sel;
+    [inv invoke];
+    NSInteger value = 0;
+    [inv getReturnValue:&value];
+    return value;
+}
+
+static BOOL APSWEqualOrBothNil(id a, id b) {
+    return (!a && !b) || (a && b && [a isEqual:b]);
+}
+
+// Only report the presence/shape of trust-related values, not the contents,
+// identities, certificate names, EAP dictionaries or descriptions.
+static NSString *APSWCollectionSummary(id value, Class expected) {
+    if (!value) return @"nil";
+    if (![value isKindOfClass:expected]) return @"unexpected type";
+    return [NSString stringWithFormat:@"%lu entries", (unsigned long)[value count]];
+}
+
+static id APSWRecoverRememberedEnterpriseProfile(id interface, NSData *ssid,
+                                                 NSMutableArray<NSString *> *lines) {
+    NSString *stage = @"remembered configuration";
+    @try {
+        Class configClass = NSClassFromString(@"CWConfiguration");
+        Class legacyClass = NSClassFromString(@"CWNetworkProfile");
+        Class recoveredClass = NSClassFromString(@"CWFNetworkProfile");
+        id config = APSWGetObject(interface, @"configuration");
+        if (!configClass || !legacyClass || !recoveredClass ||
+            ![config isKindOfClass:configClass]) {
+            [lines addObject:@"Recovery: configuration or required classes unavailable"];
+            return nil;
+        }
+        id profiles = APSWGetObject(config, @"networkProfiles");
+        if (![profiles isKindOfClass:NSOrderedSet.class]) {
+            [lines addObject:@"Recovery: expected ordered set of remembered profiles unavailable"];
+            return nil;
+        }
+
+        stage = @"unique exact SSID/security match";
+        NSInteger security = APSWGetInteger(interface, @"security");
+        NSUInteger ssidMatches = 0, securityMatches = 0;
+        id selected = nil;
+        for (id profile in (NSOrderedSet *)profiles) {
+            if (![profile isKindOfClass:legacyClass]) {
+                [lines addObject:@"Recovery: unexpected remembered-profile type; cannot establish uniqueness"];
+                return nil;
+            }
+            if (!APSWMatchesSSID(APSWGetObject(profile, @"ssidData"), ssid)) continue;
+            ssidMatches++;
+            if (APSWGetInteger(profile, @"security") != security) continue;
+            securityMatches++;
+            selected = profile;
+        }
+        [lines addObject:[NSString stringWithFormat:
+            @"Remembered profiles: %lu; exact SSID matches: %lu; exact SSID and security matches: %lu",
+            (unsigned long)[profiles count], (unsigned long)ssidMatches, (unsigned long)securityMatches]];
+        if (securityMatches != 1) {
+            [lines addObject:@"Recovery: no unique exact match"];
+            return nil;
+        }
+
+        stage = @"CoreWLAN profile conversion";
+        id converted = APSWGetObject(selected, @"coreWiFiNetworkProfile");
+        if (![converted isKindOfClass:recoveredClass]) {
+            [lines addObject:@"Recovery: conversion returned nil or unexpected object type"];
+            return nil;
+        }
+        [lines addObject:@"Recovery: coreWiFiNetworkProfile returned CWFNetworkProfile"];
+        NSString *identifier = nil;
+        BOOL identityOK = APSWDescribeProfile(converted, recoveredClass, ssid,
+            @"Converted profile", lines, &identifier);
+        id originalIdentifier = APSWGetObject(selected, @"identifier");
+        BOOL comparable = [originalIdentifier isKindOfClass:NSString.class] &&
+            [(NSString *)originalIdentifier length] > 0 && identifier != nil;
+        BOOL sameIdentifier = comparable && [originalIdentifier isEqual:identifier];
+        [lines addObject:[NSString stringWithFormat:@"Original/converted identifiers: %@",
+                          comparable ? (sameIdentifier ? @"equal" : @"different") : @"not comparable"]];
+
+        stage = @"converted profile authentication metadata";
+        id eap = APSWGetObject(converted, @"EAPProfile");
+        id types = APSWGetObject(converted, @"acceptedEAPTypes");
+        id innerTypes = APSWGetObject(converted, @"innerAcceptedEAPTypes");
+        id names = APSWGetObject(converted, @"TLSTrustedServerNames");
+        [lines addObject:[NSString stringWithFormat:@"Converted EAPProfile: %@",
+                          APSWCollectionSummary(eap, NSDictionary.class)]];
+        [lines addObject:[NSString stringWithFormat:@"Converted accepted EAP types: %@",
+                          APSWCollectionSummary(types, NSArray.class)]];
+        [lines addObject:[NSString stringWithFormat:@"Converted inner EAP types: %@",
+                          APSWCollectionSummary(innerTypes, NSArray.class)]];
+        [lines addObject:[NSString stringWithFormat:@"Converted TLS trusted server names: %@",
+                          APSWCollectionSummary(names, NSArray.class)]];
+        id originalPayload = APSWGetObject(selected, @"payloadUUID");
+        id convertedPayload = APSWGetObject(converted, @"payloadUUID");
+        BOOL payloadMatches = APSWEqualOrBothNil(originalPayload, convertedPayload);
+        [lines addObject:[NSString stringWithFormat:@"Profile payload UUID: %@",
+                          payloadMatches ? (originalPayload ? @"retained" : @"absent on both") : @"different or missing"]];
+
+        [lines addObject:@"Trust preservation against the active 802.1X configuration: not established"];
+        if (!identityOK || !sameIdentifier || !payloadMatches) {
+            [lines addObject:@"Recovery candidate: identity/provenance checks incomplete; not attached"];
+            return nil;
+        }
+        // Even a profile without explicit EAP metadata can be inspected locally.
+        // This is NOT authorization for a live association or proof of trust.
+        [lines addObject:@"Recovery candidate: identity checks passed; LOCAL COPY TEST ONLY"];
+        return converted;
+    } @catch (NSException *exception) {
+        [lines addObject:[NSString stringWithFormat:@"Recovery stopped at %@ (exception details omitted)", stage]];
+        return nil;
+    }
+}
+
+static BOOL APSWRecoveredProfileCopyMatches(id original, id stored, NSData *ssid) {
+    if (!APSWProfileMatches(stored, NSClassFromString(@"CWFNetworkProfile"), ssid,
+                            APSWGetObject(original, @"identifier"))) return NO;
+    // Explicit readback of the metadata exposed by the converted object.
+    // Equality here cannot establish preservation from the original EAPOL profile.
+    for (NSString *field in @[@"EAPProfile", @"acceptedEAPTypes", @"innerAcceptedEAPTypes",
+                              @"TLSTrustedServerNames", @"payloadUUID"]) {
+        if (!APSWEqualOrBothNil(APSWGetObject(original, field), APSWGetObject(stored, field)))
+            return NO;
+    }
+    return YES;
 }
 
 static APSWCoreWiFiPreparation *APSWBuildParameters(NSObject *interface, NSObject *network,
@@ -286,18 +425,28 @@ static APSWCoreWiFiPreparation *APSWBuildParameters(NSObject *interface, NSObjec
             // constructing a new EAP profile or altering certificate settings.
             // If identity cannot be established, fail closed before submission.
             NSString *profileIdentifier = nil;
+            id recovered = nil;
             Class profileClass = NSClassFromString(@"CWFNetworkProfile");
             if (enterprise) {
                 stage = @"existing enterprise profile identity";
-                id current = APSWInspectExistingEnterpriseProfile(underlying, scan, expectedSSID, lines);
+                BOOL bothNil = NO;
+                id current = APSWInspectExistingEnterpriseProfile(underlying, scan, expectedSSID, lines, &bothNil);
                 if (live) {
+                    // Unchanged live policy: recovered profiles are NOT eligible.
                     if (!current) break;
                     profileIdentifier = APSWGetObject(current, @"identifier");
                     APSWSetObject(params, @"setKnownNetworkProfile:", current);
                     [lines addObject:@"Existing matching enterprise profile supplied unchanged; no trust overrides"];
+                } else if (bothNil) {
+                    [lines addObject:@"Profile recovery: both native getters returned nil; inspecting remembered CoreWLAN profile"];
+                    recovered = APSWRecoverRememberedEnterpriseProfile(interface, expectedSSID, lines);
+                    if (recovered) {
+                        stage = @"recovered profile local copy";
+                        APSWSetObject(params, @"setKnownNetworkProfile:", recovered);
+                    }
+                } else if (!current) {
+                    [lines addObject:@"Profile recovery skipped: native getters did not both return nil successfully"];
                 }
-                // During dry run, report profile readiness separately. Never
-                // attach the profile or block local dummy parameter inspection.
             }
 
             // Re-read the copy of the scan result and every flag after the
@@ -318,9 +467,17 @@ static APSWCoreWiFiPreparation *APSWBuildParameters(NSObject *interface, NSObjec
                 if (!APSWProfileMatches(storedProfile, profileClass, expectedSSID, profileIdentifier) ||
                     ![storedProfile isEqual:APSWGetObject(underlying, @"currentKnownNetworkProfile")]) break;
                 [lines addObject:@"Existing enterprise profile: copy readback verified"];
+            } else if (recovered) {
+                stage = @"recovered profile local copy readback";
+                if (!APSWRecoveredProfileCopyMatches(recovered, storedProfile, expectedSSID)) {
+                    [lines addObject:@"Recovered profile copy: failed identity or metadata equality"];
+                    break;
+                }
+                [lines addObject:@"Recovered profile copy: identity and exposed EAP/TLS metadata retained locally"];
+                [lines addObject:@"Recovered profile live eligibility: BLOCKED pending trust/provenance review"];
             } else {
                 if (storedProfile != nil) break;
-                [lines addObject:enterprise ? @"Known network profile parameter: nil (read-only lookup only; not attached or modified)" : @"Known network profile: nil (not retrieved or modified)"];
+                [lines addObject:enterprise ? @"Known network profile parameter: nil (no candidate attached)" : @"Known network profile: nil (not retrieved or modified)"];
             }
             if (live) {
                 result.underlying = underlying;
