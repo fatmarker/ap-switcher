@@ -135,6 +135,77 @@ static BOOL APSWProfileMatches(id profile, Class profileClass, NSData *ssid, NSS
         APSWGetBool(profile, @"isEAP");
 }
 
+// Read-only profile diagnosis. Report presence and checks, never identifiers,
+// EAP dictionaries, server names, credential values or raw object descriptions.
+static BOOL APSWDescribeProfile(id profile, Class profileClass, NSData *ssid,
+                                 NSString *label, NSMutableArray<NSString *> *lines,
+                                 NSString **identifierOut) {
+    if (!profile) {
+        [lines addObject:[NSString stringWithFormat:@"%@: nil", label]];
+        return NO;
+    }
+    if (!profileClass || ![profile isKindOfClass:profileClass]) {
+        [lines addObject:[NSString stringWithFormat:@"%@: unexpected object type (%@)",
+                          label, NSStringFromClass([profile class])]];
+        return NO;
+    }
+    BOOL identifierOK = NO, ssidOK = NO, enterpriseOK = NO;
+    @try {
+        id identifier = APSWGetObject(profile, @"identifier");
+        identifierOK = [identifier isKindOfClass:NSString.class] && [(NSString *)identifier length] > 0;
+        if (identifierOK && identifierOut) *identifierOut = identifier;
+        [lines addObject:[NSString stringWithFormat:@"%@ identifier: %@",
+                          label, identifierOK ? @"nonempty string" : (identifier ?
+                            [NSString stringWithFormat:@"missing/unsupported value type (%@)", NSStringFromClass([identifier class])] : @"nil")]];
+    } @catch (NSException *exception) {
+        [lines addObject:[NSString stringWithFormat:@"%@ identifier: getter unavailable", label]];
+    }
+    @try {
+        id value = APSWGetObject(profile, @"SSID");
+        ssidOK = APSWMatchesSSID(value, ssid);
+        [lines addObject:[NSString stringWithFormat:@"%@ SSID: %@",
+                          label, ssidOK ? @"matches target" : (value ? @"does not match or unsupported type" : @"nil")]];
+    } @catch (NSException *exception) {
+        [lines addObject:[NSString stringWithFormat:@"%@ SSID: getter unavailable", label]];
+    }
+    @try {
+        enterpriseOK = APSWGetBool(profile, @"isEAP");
+        [lines addObject:[NSString stringWithFormat:@"%@ isEAP: %@", label, enterpriseOK ? @"true" : @"false"]];
+    } @catch (NSException *exception) {
+        [lines addObject:[NSString stringWithFormat:@"%@ isEAP: getter unavailable", label]];
+    }
+    return identifierOK && ssidOK && enterpriseOK;
+}
+
+static id APSWInspectExistingEnterpriseProfile(id underlying, id scan, NSData *ssid,
+                                                NSMutableArray<NSString *> *lines) {
+    Class profileClass = NSClassFromString(@"CWFNetworkProfile");
+    id current = nil;
+    id matching = nil;
+    @try {
+        current = APSWGetObject(underlying, @"currentKnownNetworkProfile");
+    } @catch (NSException *exception) {
+        [lines addObject:@"Current profile lookup: getter unavailable or raised exception"];
+    }
+    @try {
+        matching = APSWGetObjectWithArgument(underlying, @"knownNetworkProfileMatchingScanResult:", scan);
+    } @catch (NSException *exception) {
+        [lines addObject:@"Target profile lookup: getter unavailable or raised exception"];
+    }
+    NSString *currentIdentifier = nil;
+    NSString *matchingIdentifier = nil;
+    BOOL currentOK = APSWDescribeProfile(current, profileClass, ssid, @"Current profile", lines, &currentIdentifier);
+    BOOL matchingOK = APSWDescribeProfile(matching, profileClass, ssid, @"Target profile", lines, &matchingIdentifier);
+    BOOL identifiersMatch = currentIdentifier && matchingIdentifier &&
+        [currentIdentifier isEqualToString:matchingIdentifier];
+    [lines addObject:[NSString stringWithFormat:@"Profile identifiers match: %@",
+                      identifiersMatch ? @"yes" : (currentIdentifier && matchingIdentifier ? @"no" : @"not comparable")]];
+    BOOL verified = currentOK && matchingOK && identifiersMatch;
+    [lines addObject:verified ? @"Enterprise profile compatibility: verified" :
+                     @"Enterprise profile compatibility: NOT verified (live association remains blocked)"];
+    return verified ? current : nil;
+}
+
 static APSWCoreWiFiPreparation *APSWBuildParameters(NSObject *interface, NSObject *network,
     NSString *expectedInterfaceName, NSString *expectedBSSID, NSData *expectedSSID,
     BOOL enterprise, BOOL personal, BOOL live, NSString *username, NSString *password) {
@@ -216,15 +287,17 @@ static APSWCoreWiFiPreparation *APSWBuildParameters(NSObject *interface, NSObjec
             // If identity cannot be established, fail closed before submission.
             NSString *profileIdentifier = nil;
             Class profileClass = NSClassFromString(@"CWFNetworkProfile");
-            if (live && enterprise) {
+            if (enterprise) {
                 stage = @"existing enterprise profile identity";
-                id current = APSWGetObject(underlying, @"currentKnownNetworkProfile");
-                if (!APSWProfileMatches(current, profileClass, expectedSSID, nil)) break;
-                profileIdentifier = APSWGetObject(current, @"identifier");
-                id matching = APSWGetObjectWithArgument(underlying, @"knownNetworkProfileMatchingScanResult:", scan);
-                if (!APSWProfileMatches(matching, profileClass, expectedSSID, profileIdentifier)) break;
-                APSWSetObject(params, @"setKnownNetworkProfile:", current);
-                [lines addObject:@"Existing matching enterprise profile supplied unchanged; no trust overrides"];
+                id current = APSWInspectExistingEnterpriseProfile(underlying, scan, expectedSSID, lines);
+                if (live) {
+                    if (!current) break;
+                    profileIdentifier = APSWGetObject(current, @"identifier");
+                    APSWSetObject(params, @"setKnownNetworkProfile:", current);
+                    [lines addObject:@"Existing matching enterprise profile supplied unchanged; no trust overrides"];
+                }
+                // During dry run, report profile readiness separately. Never
+                // attach the profile or block local dummy parameter inspection.
             }
 
             // Re-read the copy of the scan result and every flag after the
@@ -247,7 +320,7 @@ static APSWCoreWiFiPreparation *APSWBuildParameters(NSObject *interface, NSObjec
                 [lines addObject:@"Existing enterprise profile: copy readback verified"];
             } else {
                 if (storedProfile != nil) break;
-                [lines addObject:@"Known network profile: nil (not retrieved or modified)"];
+                [lines addObject:enterprise ? @"Known network profile parameter: nil (read-only lookup only; not attached or modified)" : @"Known network profile: nil (not retrieved or modified)"];
             }
             if (live) {
                 result.underlying = underlying;

@@ -1,12 +1,27 @@
 import SwiftUI
 
+final class PopoverLayout: ObservableObject {
+    @Published var maxHeight: Double = 600
+}
+
 struct MenuBarView: View {
     @ObservedObject var monitor: WiFiMonitor
+    @ObservedObject var layout: PopoverLayout
     @StateObject var locationManager = LocationManager()
     @State private var showSettings = false
+    @State private var showDiagnostics = false
+    @AppStorage("showAccessPoints") private var showAccessPoints = true
     @AppStorage("popoverHeight") private var popoverHeight: Double = 600
     @State private var dragStartHeight: Double?
-    @State private var contentHeight: Double = .greatestFiniteMagnitude
+    @State private var contentHeight: Double = 600
+
+    // Footer and resize grip are outside the scrolling content.
+    private let footerHeight: Double = 40
+    private let gripHeight: Double = 12
+
+    private var fittedHeight: Double {
+        min(layout.maxHeight, max(120, min(popoverHeight, contentHeight + footerHeight + gripHeight)))
+    }
     
     var body: some View {
         VStack(spacing: 0) {
@@ -143,19 +158,22 @@ struct MenuBarView: View {
                     .buttonStyle(.plain)
                 }
             } else {
-                HStack {
-                    Image(systemName: "antenna.radiowaves.left.and.right")
-                        .font(.caption)
-                    Text("Access Points")
-                        .font(.caption)
-                        .fontWeight(.medium)
-                    Spacer()
-                    Text("\(monitor.sameNetworkAPs.count) on this network")
-                        .font(.caption2)
-                        .foregroundColor(.secondary)
+                DisclosureGroup(isExpanded: $showAccessPoints) {
+                    APGraphView(monitor: monitor)
+                        .padding(.top, 6)
+                } label: {
+                    HStack {
+                        Image(systemName: "antenna.radiowaves.left.and.right")
+                            .font(.caption)
+                        Text("Access Points")
+                            .font(.caption)
+                            .fontWeight(.medium)
+                        Spacer()
+                        Text("\(monitor.sameNetworkAPs.count) on this network")
+                            .font(.caption2)
+                            .foregroundColor(.secondary)
+                    }
                 }
-                
-                APGraphView(monitor: monitor)
             }
             
             // Recent activity
@@ -254,7 +272,10 @@ struct MenuBarView: View {
                     .foregroundColor(.secondary)
                 }
                 HStack(spacing: 8) {
-                    ActionButton(title: "Scan APs", icon: "antenna.radiowaves.left.and.right", action: { monitor.scanForAPs() })
+                    ActionButton(title: "Scan APs", icon: "antenna.radiowaves.left.and.right", action: {
+                        showAccessPoints = true
+                        monitor.scanForAPs()
+                    })
                         .disabled(!enabled || monitor.scanInFlight || monitor.isRoaming || monitor.associationLockedOut || !monitor.isConnected || !monitor.hasLocationAccess)
                 }
             }
@@ -267,22 +288,29 @@ struct MenuBarView: View {
                 .foregroundColor(monitor.associationLockedOut ? .red : .secondary)
                 .frame(maxWidth: .infinity, alignment: .leading)
             if !monitor.lastAssociationReport.isEmpty {
-                DisclosureGroup("Last diagnostics") {
+                DisclosureGroup("Last diagnostics", isExpanded: $showDiagnostics) {
                     Text(monitor.lastAssociationReport)
                         .font(.system(size: 10, design: .monospaced))
                         .textSelection(.enabled)
                         .frame(maxWidth: .infinity, alignment: .leading)
-                    Button("Copy diagnostics") {
-                        NSPasteboard.general.clearContents()
-                        NSPasteboard.general.setString(monitor.lastAssociationReport, forType: .string)
-                    }
-                    .controlSize(.small)
                 }
                 .font(.caption)
             }
-            Divider()
+        }
+            .padding()
+            .background(
+                GeometryReader { geo in
+                    Color.clear.preference(key: ContentHeightKey.self, value: geo.size.height)
+                }
+            )
+        }
+        .scrollIndicators(.automatic)
+        .onPreferenceChange(ContentHeightKey.self) { height in
+            if height > 0 && height.isFinite { contentHeight = height }
+        }
 
-            HStack(spacing: 0) {
+            Divider()
+            HStack(spacing: 8) {
                 Button(action: {
                     let bundlePath = Bundle.main.bundleURL.path
                     let pid = String(ProcessInfo.processInfo.processIdentifier)
@@ -305,7 +333,19 @@ struct MenuBarView: View {
                 }
                 .buttonStyle(.plain)
 
-                Spacer()
+                Spacer(minLength: 4)
+                if !monitor.lastAssociationReport.isEmpty {
+                    Button {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(monitor.lastAssociationReport, forType: .string)
+                    } label: {
+                        Label("Copy diagnostics", systemImage: "doc.on.doc")
+                            .font(.caption)
+                    }
+                    .controlSize(.small)
+                    .help("Copy the full report without expanding it")
+                }
+                Spacer(minLength: 4)
 
                 Button(action: { NSApplication.shared.terminate(nil) }) {
                     HStack(spacing: 4) {
@@ -317,37 +357,24 @@ struct MenuBarView: View {
                 }
                 .buttonStyle(.plain)
             }
-        }
-            .padding()
-            .background(
-                GeometryReader { geo in
-                    Color.clear.preference(key: ContentHeightKey.self, value: geo.size.height)
-                }
+            .padding(.horizontal, 12)
+            .frame(height: footerHeight - 1)
+
+        ResizeHandle()
+            .frame(height: gripHeight)
+            .gesture(
+                DragGesture()
+                    .onChanged { value in
+                        if dragStartHeight == nil { dragStartHeight = fittedHeight }
+                        let newHeight = (dragStartHeight ?? fittedHeight) + value.translation.height
+                        popoverHeight = min(max(newHeight, min(300, layout.maxHeight)), layout.maxHeight)
+                    }
+                    .onEnded { _ in dragStartHeight = nil }
             )
         }
-        .scrollIndicators(.automatic)
-        .fixedSize(horizontal: false, vertical: !showSettings)
-        .onPreferenceChange(ContentHeightKey.self) { height in
-            contentHeight = height
-        }
-
-        if showSettings {
-            ResizeHandle()
-                .gesture(
-                    DragGesture()
-                        .onChanged { value in
-                            if dragStartHeight == nil { dragStartHeight = popoverHeight }
-                            let newHeight = (dragStartHeight ?? popoverHeight) + value.translation.height
-                            popoverHeight = min(max(newHeight, 300), contentHeight)
-                        }
-                        .onEnded { _ in dragStartHeight = nil }
-                )
-        }
-        }
-        .frame(width: 320, height: showSettings ? popoverHeight : nil)
-        .animation(.easeInOut(duration: 0.2), value: showSettings)
+        .frame(width: 320, height: fittedHeight)
     }
-    
+
     var statusColor: Color {
         if !monitor.isConnected { return .gray }
         if monitor.signalStrength < -80 { return .red }

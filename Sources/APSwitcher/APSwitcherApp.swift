@@ -7,6 +7,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, CLLocationManagerDeleg
     private let locationManager = CLLocationManager()
     private var statusItem: NSStatusItem!
     private let popover = NSPopover()
+    private let popoverLayout = PopoverLayout()
     private var cancellables: Set<AnyCancellable> = []
     let monitor = WiFiMonitor()
 
@@ -34,7 +35,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, CLLocationManagerDeleg
 
         popover.behavior = .transient
         popover.contentViewController = NSViewController()
-        popover.contentViewController?.view = NSHostingView(rootView: MenuBarView(monitor: monitor))
+        popover.contentViewController?.view = NSHostingView(rootView: MenuBarView(monitor: monitor, layout: popoverLayout))
 
         monitor.objectWillChange
             .receive(on: DispatchQueue.main)
@@ -109,6 +110,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, CLLocationManagerDeleg
         if popover.isShown {
             popover.performClose(sender)
         } else {
+            // Reserve room for the menu bar, popover arrow and window margins.
+            if let screen = button.window?.screen ?? NSScreen.main {
+                popoverLayout.maxHeight = max(120, Double(screen.visibleFrame.height) - 48)
+            }
             popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
             NSApp.activate(ignoringOtherApps: true)
             DispatchQueue.main.async { [weak self] in
