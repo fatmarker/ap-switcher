@@ -10,6 +10,7 @@ struct MenuBarView: View {
     @StateObject var locationManager = LocationManager()
     @State private var showSettings = false
     @State private var showDiagnostics = false
+    @State private var confirmLiveAutoJoin = false
     @AppStorage("showAccessPoints") private var showAccessPoints = true
     @AppStorage("popoverHeight") private var popoverHeight: Double = 600
     @State private var dragStartHeight: Double?
@@ -312,6 +313,32 @@ struct MenuBarView: View {
                 Text("Local best/manual parameter inspection. Enable CoreWiFi dry run first. No scan or connection request.")
                     .font(.caption2)
                     .foregroundColor(.secondary)
+                if confirmLiveAutoJoin && monitor.canRunLiveAutoJoin {
+                    Text("This experimental request may interrupt WiFi or select another network. No specific AP is targeted. Run once?")
+                        .font(.caption2)
+                        .foregroundColor(.secondary)
+                    HStack {
+                        Button("Cancel") { confirmLiveAutoJoin = false }
+                        Spacer()
+                        Button("Run once") {
+                            confirmLiveAutoJoin = false
+                            monitor.runLiveAutoJoin()
+                        }
+                        .controlSize(.small)
+                    }
+                } else {
+                    Button("Run live AutoJoin…") { confirmLiveAutoJoin = true }
+                        .controlSize(.small)
+                        .disabled(!monitor.canRunLiveAutoJoin)
+                    Text(monitor.autoJoinLiveAttempted
+                         ? "Live test used this launch. Restart to repeat."
+                         : "Experimental · WPA2 Enterprise only · one request per launch. CoreWiFi dry run must remain enabled for all other association controls.")
+                        .font(.caption2)
+                        .foregroundColor(.secondary)
+                }
+            }
+            .onChange(of: monitor.canRunLiveAutoJoin) { _, available in
+                if !available { confirmLiveAutoJoin = false }
             }
 
             Divider()

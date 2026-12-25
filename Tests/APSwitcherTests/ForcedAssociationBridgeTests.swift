@@ -198,6 +198,27 @@ final class ForcedAssociationBridgeTests: XCTestCase {
         XCTAssertTrue(report.contains("No AutoJoin request submitted"), report)
     }
 
+    func testAutoJoinLiveRejectsMissingCoreWiFiGetterWithoutCallingGate() {
+        var gateCalls = 0
+        let report = APSWSubmitAutoJoin(NSObject(), "en0") {
+            gateCalls += 1
+            return true
+        }
+        XCTAssertEqual(gateCalls, 0)
+        XCTAssertTrue(report.hasPrefix("FAIL:"), report)
+        XCTAssertTrue(report.contains("No AutoJoin request submitted"), report)
+    }
+
+    func testAutoJoinLiveRejectsEmptyInterfaceNameWithoutCallingGate() {
+        var gateCalls = 0
+        let report = APSWSubmitAutoJoin(NSObject(), "") {
+            gateCalls += 1
+            return true
+        }
+        XCTAssertEqual(gateCalls, 0)
+        XCTAssertTrue(report.contains("No AutoJoin request submitted"), report)
+    }
+
     func testAutoJoinDryRunRejectsEmptyInterfaceName() {
         let report = APSWInspectAutoJoinParameters(NSObject(), "")
         XCTAssertTrue(report.hasPrefix("FAIL:"), report)

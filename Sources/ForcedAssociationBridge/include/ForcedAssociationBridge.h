@@ -44,4 +44,8 @@ FOUNDATION_EXPORT NSString *APSWReadNativeRoamHistory(NSObject *interface,
 // local best/manual parameter labels. Never submit a request.
 FOUNDATION_EXPORT NSString *APSWInspectAutoJoinParameters(NSObject *interface,
     NSString *expectedInterfaceName);
+// Repeats local validation and submits exactly one request only if gate allows.
+// Result is a sanitized report, not a guarantee of AP selection.
+FOUNDATION_EXPORT NSString *APSWSubmitAutoJoin(NSObject *interface,
+    NSString *expectedInterfaceName, BOOL (^gate)(void));
 NS_ASSUME_NONNULL_END

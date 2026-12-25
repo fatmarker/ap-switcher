@@ -685,10 +685,12 @@ static void APSWSetAutoJoinInteger(id object, NSString *name, NSInteger value) {
     [inv invoke];
 }
 
-NSString *APSWInspectAutoJoinParameters(NSObject *interface, NSString *expectedInterfaceName) {
+static NSString *APSWRunAutoJoin(NSObject *interface, NSString *expectedInterfaceName,
+                                 BOOL (^gate)(void)) {
     NSMutableArray<NSString *> *lines = [NSMutableArray array];
     NSString *stage = @"CWInterface.corewifi getter";
     BOOL passed = NO;
+    BOOL submitted = NO;
     @try {
         do {
             if (!expectedInterfaceName.length ||
@@ -707,7 +709,7 @@ NSString *APSWInspectAutoJoinParameters(NSObject *interface, NSString *expectedI
                 NSSelectorFromString(@"performAutoJoinWithParameters:error:"), @encode(BOOL), 4, "@");
             if (!sig || sig.methodReturnLength != sizeof(BOOL) ||
                 !APSWIsType([sig getArgumentTypeAtIndex:3], "^@")) break;
-            [lines addObject:@"AutoJoin selector ABI: compatible (NOT invoked)"];
+            [lines addObject:@"AutoJoin selector ABI: compatible"];
             stage = @"blank local parameter object";
             id params = APSWNewLocalObject(parametersClass);
             if (!params || ![params isKindOfClass:parametersClass]) break;
@@ -732,14 +734,58 @@ NSString *APSWInspectAutoJoinParameters(NSObject *interface, NSString *expectedI
             [lines addObject:@"Readback: mode=2 (best); trigger=16 (manual)"];
             [lines addObject:@"Preferred channels: nil (not set)"];
             [lines addObject:@"Target network profile: nil (not queried, not set)"];
-            [lines addObject:@"No target BSSID specified; selection would be system-controlled."];
-            passed = YES;
+            [lines addObject:@"No target BSSID specified; selection is system-controlled."];
+            if (!gate) {
+                passed = YES;
+                break;
+            }
+            stage = @"final interface and parameter validation";
+            if (![APSWGetObject(underlying, @"interfaceName") isEqualToString:expectedInterfaceName] ||
+                APSWGetInteger(params, @"mode") != 2 || APSWGetInteger(params, @"trigger") != 16 ||
+                APSWGetObject(params, @"preferredChannels") != nil ||
+                APSWGetObject(params, @"targetNetworkProfile") != nil) break;
+            NSInvocation *inv = [NSInvocation invocationWithMethodSignature:sig];
+            inv.target = underlying;
+            inv.selector = NSSelectorFromString(@"performAutoJoinWithParameters:error:");
+            NSError *__autoreleasing error = nil;
+            NSError *__autoreleasing *errorPointer = &error;
+            [inv setArgument:&params atIndex:2];
+            [inv setArgument:&errorPointer atIndex:3];
+            stage = @"final submission gate";
+            if (!gate()) break;
+            stage = @"AutoJoin API invocation";
+            submitted = YES;
+            [inv invoke];
+            BOOL result = NO;
+            [inv getReturnValue:&result];
+            if (error) {
+                [lines addObject:[NSString stringWithFormat:@"AutoJoin error %@ (%ld)",
+                                  error.domain, (long)error.code]];
+            } else if (!result) {
+                [lines addObject:@"AutoJoin returned false without an error."];
+            }
+            passed = result && error == nil;
         } while (0);
     } @catch (NSException *exception) {
-        [lines addObject:@"Runtime inspection raised an exception; details omitted."];
+        [lines addObject:@"Runtime operation raised an exception; details omitted."];
     }
-    [lines insertObject:(passed ? @"PASS: Local AutoJoin preflight verified."
-        : [NSString stringWithFormat:@"FAIL: AutoJoin preflight at %@.", stage]) atIndex:0];
-    [lines addObject:@"No AutoJoin request submitted. Authorization, operational behavior and authentication continuity remain unverified."];
+    NSString *headline = passed
+        ? (submitted ? @"PASS: AutoJoin API returned success." : @"PASS: Local AutoJoin preflight verified.")
+        : [NSString stringWithFormat:@"FAIL: AutoJoin %@ at %@.", submitted ? @"request" : @"preflight", stage];
+    [lines insertObject:headline atIndex:0];
+    if (submitted) {
+        [lines addObject:@"One AutoJoin invocation attempted. No fallback or retry. API success does not verify a roam or authentication continuity."];
+    } else {
+        [lines addObject:@"No AutoJoin request submitted. Authorization, operational behavior and authentication continuity remain unverified."];
+    }
     return [lines componentsJoinedByString:@"\n"];
+}
+
+NSString *APSWInspectAutoJoinParameters(NSObject *interface, NSString *expectedInterfaceName) {
+    return APSWRunAutoJoin(interface, expectedInterfaceName, nil);
+}
+
+NSString *APSWSubmitAutoJoin(NSObject *interface, NSString *expectedInterfaceName, BOOL (^gate)(void)) {
+    if (!gate) return @"FAIL: AutoJoin submission requires a gate. No AutoJoin request submitted.";
+    return APSWRunAutoJoin(interface, expectedInterfaceName, gate);
 }

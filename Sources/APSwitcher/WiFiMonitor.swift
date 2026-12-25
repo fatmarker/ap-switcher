@@ -21,6 +21,7 @@ class WiFiMonitor: ObservableObject {
     @Published private(set) var preferredBSSIDs: Set<String> = []
     @Published private(set) var isRoaming: Bool = false
     @Published private(set) var associationLockedOut = false
+    @Published private(set) var autoJoinLiveAttempted = false
     @Published private(set) var forceBSSIDEnabled = false
     @Published private(set) var coreWiFiDryRunEnabled = true
     @Published private(set) var directCoreWiFiEnabled = false
@@ -620,6 +621,149 @@ class WiFiMonitor: ObservableObject {
                     ? "AutoJoin dry run passed. No request submitted."
                     : "AutoJoin dry run did not pass. No request submitted."
                 self.checkWiFi()
+            }
+        }
+    }
+
+    var canRunLiveAutoJoin: Bool {
+        canInspectAutoJoin && !autoJoinLiveAttempted &&
+        currentSecurityLabel == "WPA2 Enterprise"
+    }
+
+    /// One explicitly confirmed experiment per app launch. CoreWiFi selects
+    /// the destination itself; do not claim a target or enforce a preference.
+    func runLiveAutoJoin() {
+        guard canRunLiveAutoJoin else { return }
+        let originalBSSID = bssid
+        let originalSSID = ssid
+        checkWiFi()
+        guard canRunLiveAutoJoin, bssid == originalBSSID, ssid == originalSSID,
+              let interface = wifiClient.interface(), let name = interface.interfaceName,
+              let originalBytes = interface.ssidData(), !originalBytes.isEmpty,
+              interface.ssid() == originalSSID, interface.bssid() == originalBSSID,
+              interface.security() == .wpa2Enterprise else {
+            associationStatus = "AutoJoin not started: original WPA2 Enterprise connection changed."
+            return
+        }
+        let security = interface.security()
+        let attempt = ManualAssociationAttempt()
+        associationAttempt = attempt
+        autoJoinLiveAttempted = true
+        isRoaming = true
+        clearScanResults()
+        scanStatus = "Scan again after the AutoJoin experiment."
+        associationStatus = "Preparing one live AutoJoin request…"
+        lastAssociationReport = ""
+        let startedAt = Date()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 10) { [weak self] in
+            guard let self = self, self.associationAttempt === attempt else { return }
+            self.associationStatus = "Waiting for AutoJoin or diagnostics. No retry. Quit if WiFi cannot recover."
+        }
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self = self else { return }
+            let probe = GatewayProbe(interfaceName: name)
+            let events = AssociationEventTrace(interfaceName: name)
+            var submitted = false
+            var start = ProcessInfo.processInfo.systemUptime
+            var apiDuration: TimeInterval?
+            var baseline = "not started"
+            var before = "not queried"
+            var after = "not queried"
+            var details = "FAIL: Original link changed or experiment cancelled. No AutoJoin request submitted."
+            var observations: [String] = []
+            var previous: String?
+            var stableCount = 0
+            var lastValidBSSID: String?
+            func originalLinkMatches() -> Bool {
+                !attempt.isCancelled && interface.interfaceName == name &&
+                interface.ssidData() == originalBytes && interface.bssid() == originalBSSID &&
+                interface.security() == security
+            }
+            if originalLinkMatches() {
+                before = APSWReadCoreWiFiStatus(interface)
+                baseline = probe.prepare()
+                events.start(client: self.wifiClient)
+                details = APSWSubmitAutoJoin(interface, name) {
+                    guard originalLinkMatches(), attempt.beginOnce() else { return false }
+                    submitted = true
+                    DispatchQueue.main.async {
+                        guard self.associationAttempt === attempt else { return }
+                        self.associationStatus = "One live AutoJoin request in progress…"
+                    }
+                    probe.start()
+                    start = ProcessInfo.processInfo.systemUptime
+                    return true
+                }
+                if submitted {
+                    apiDuration = ProcessInfo.processInfo.systemUptime - start
+                    // Observe even when the API reports an error, since a
+                    // request may have partially changed the connection.
+                    let deadline = ProcessInfo.processInfo.systemUptime + 8
+                    while !attempt.isCancelled && ProcessInfo.processInfo.systemUptime < deadline {
+                        let current = interface.bssid()
+                        let same = interface.ssidData() == originalBytes && interface.security() == security
+                        let valid = same && !(current ?? "").isEmpty
+                        let sample = valid ? "\(current ?? "") / Ch \(interface.wlanChannel()?.channelNumber ?? 0)" : "original enterprise network not verified"
+                        if sample != previous {
+                            observations.append(String(format: "+%.0f ms: %@", (ProcessInfo.processInfo.systemUptime - start) * 1000, sample))
+                            previous = sample
+                        }
+                        if valid, current == lastValidBSSID { stableCount += 1 }
+                        else { stableCount = valid ? 1 : 0 }
+                        lastValidBSSID = valid ? current : nil
+                        Thread.sleep(forTimeInterval: 0.25)
+                    }
+                }
+            }
+            let measurement = submitted ? probe.finish() :
+                GatewayProbe.Result(postReachable: nil, summary: "outage not measured; no request submitted")
+            let eventReport = events.finish(client: self.wifiClient)
+            if submitted { after = APSWReadCoreWiFiStatus(interface) }
+            let actual = interface.bssid()
+            let sameNetwork = interface.ssidData() == originalBytes &&
+                interface.security() == security && !(actual ?? "").isEmpty
+            let stable = sameNetwork && actual == lastValidBSSID && stableCount >= 2
+            let changed = stable && actual != originalBSSID
+            let apiOK = details.hasPrefix("PASS: AutoJoin API returned success.")
+            let success = submitted && apiOK && stable && !attempt.isCancelled && measurement.postReachable != false
+            let outcome: String
+            if !submitted { outcome = "Not submitted" }
+            else if !success { outcome = "API failure, cancellation, or original network/gateway not verified" }
+            else if changed { outcome = "Different BSSID verified on original network; causality and authentication continuity unverified" }
+            else { outcome = "Original BSSID retained at final verification" }
+            let apiText = apiDuration.map { String(format: "%.0f ms", $0 * 1000) } ?? "not submitted"
+            let report = [
+                "Start UTC: \(ISO8601DateFormatter().string(from: startedAt))",
+                "End UTC: \(ISO8601DateFormatter().string(from: Date()))",
+                "OS: \(ProcessInfo.processInfo.operatingSystemVersionString)",
+                "Mode: LIVE AutoJoin (best/manual; no preferred channels, target profile or target BSSID)",
+                "Interface: \(name) · Security: \(AssociationSecurity.label(for: security))",
+                "Original BSSID: \(originalBSSID)",
+                "Final BSSID: \(sameNetwork ? (actual ?? "unavailable") : "original network not verified")",
+                "API duration: \(apiText)",
+                details,
+                "Native status BEFORE (cached): \(before)",
+                "Native status AFTER (cached): \(after)",
+                "Gateway: \(baseline); \(measurement.summary)",
+                "Post-call BSSID samples: \(observations.isEmpty ? "none" : observations.joined(separator: "; "))",
+                "WiFi events: \(eventReport)",
+                "Outcome: \(outcome)",
+                "No explicit credentials, saved-profile edits, retries or fallback. Gateway probes are sampled; neither they nor BSSID changes prove EAP session retention."
+            ].joined(separator: "\n")
+            NSLog("%@", report)
+            DispatchQueue.main.async {
+                guard self.associationAttempt === attempt else { return }
+                self.associationAttempt = nil
+                self.isRoaming = false
+                self.lastAssociationReport = report
+                if submitted && !success {
+                    self.associationLockedOut = true
+                    self.setMonitoringEnabled(false)
+                    self.associationStatus = "AutoJoin failed or connection not verified. Monitoring stopped. Rejoin using macOS if necessary."
+                } else {
+                    self.associationStatus = outcome + ". Restart required for another live AutoJoin test."
+                    self.checkWiFi()
+                }
             }
         }
     }
