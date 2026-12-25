@@ -14,7 +14,18 @@
 @property(nonatomic, copy, readwrite, nullable) NSString *capturedPassword;
 @end
 
+struct __EAPOLClientItemID;
 @implementation APSWMockAssociation
+// An ABI fixture only; the native EAPOL dry-run must never call this method.
+- (BOOL)associateToEnterpriseNetwork:(NSObject *)network
+                       clientItemID:(struct __EAPOLClientItemID *)item
+                           username:(NSString *)username password:(NSString *)password
+                           identity:(SecIdentityRef)identity forceBSSID:(BOOL)forceBSSID
+                           remember:(BOOL)remember error:(out NSError **)error {
+    (void)item;
+    return [self recordNetwork:network username:username password:password enterprise:YES
+                  identityIsNil:identity == NULL forceBSSID:forceBSSID remember:remember error:error];
+}
 - (BOOL)recordNetwork:(NSObject *)network
              username:(NSString *)username
              password:(NSString *)password

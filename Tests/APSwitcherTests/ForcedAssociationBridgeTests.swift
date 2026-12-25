@@ -99,6 +99,22 @@ final class ForcedAssociationBridgeTests: XCTestCase {
         XCTAssertEqual(gateCalls, 0)
     }
 
+    func testNativeEAPOLSelectorSignatureDoesNotInvoke() {
+        let mock = APSWMockAssociation()
+        XCTAssertNil(APSWNativeEAPOLSelectorAvailability(mock))
+        XCTAssertEqual(mock.invocationCount, 0)
+    }
+
+    func testNativeEAPOLMissingSelectorIsRejected() {
+        XCTAssertNotNil(APSWNativeEAPOLSelectorAvailability(NSObject()))
+    }
+
+    func testNativeEAPOLInspectionRejectsMissingSelector() {
+        let report = APSWInspectNativeEAPOLReference(NSObject(), NSObject(), Data([65, 80]))
+        XCTAssertTrue(report.contains("Native EAPOL preflight: FAIL"))
+        XCTAssertTrue(report.contains("No association submitted"))
+    }
+
     func testMissingSelectorsAreRejectedWithoutInvocation() {
         let object = NSObject()
         XCTAssertNotNil(APSWForcedAssociationAvailability(object, true))

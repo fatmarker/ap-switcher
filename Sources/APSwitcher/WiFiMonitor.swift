@@ -510,9 +510,15 @@ class WiFiMonitor: ObservableObject {
                 details = "FAIL: Unsupported or mismatched security."
             } else {
                 // Dummy credentials are used only to exercise local setters/getters.
-                // This bridge has no code path that submits an association.
+                // The inspection entry points never submit an association.
                 details = APSWInspectCoreWiFiParameters(interface, network, interfaceName,
                     ap.bssid, ssidData, kind == .enterprise, kind == .personal)
+                if kind == .enterprise && !attempt.isCancelled &&
+                    interface.ssid() == originalSSID && interface.bssid() == originalBSSID &&
+                    interface.security() == security &&
+                    ProcessInfo.processInfo.systemUptime - scanCompleted <= lifetime {
+                    details += "\n\n" + APSWInspectNativeEAPOLReference(interface, network, ssidData)
+                }
             }
             let finalBSSID = interface.bssid()
             let unchanged = interface.ssid() == originalSSID && finalBSSID == originalBSSID
