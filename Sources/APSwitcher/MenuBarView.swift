@@ -199,12 +199,12 @@ struct MenuBarView: View {
                     .foregroundColor(.secondary)
                     .frame(maxWidth: .infinity, alignment: .leading)
 
+                Text(monitor.scanStatus)
+                    .font(.caption2)
+                    .foregroundColor(.secondary)
                 HStack(spacing: 8) {
                     ActionButton(title: "Scan APs", icon: "antenna.radiowaves.left.and.right", action: { monitor.scanForAPs() })
-                        .disabled(!enabled || monitor.isRoaming)
-
-                    ActionButton(title: "Restart WiFi", icon: "arrow.clockwise", action: { monitor.manualRestart() })
-                        .disabled(monitor.isRoaming)
+                        .disabled(!enabled || monitor.scanInFlight || !monitor.isConnected || !monitor.hasLocationAccess)
                 }
             }
             .opacity(enabled ? 1 : 0.25)
@@ -409,7 +409,7 @@ struct APGraphView: View {
                     VStack(spacing: 4) {
                         Image(systemName: "antenna.radiowaves.left.and.right.slash")
                             .foregroundColor(.secondary)
-                        Text("Scanning for access points...")
+                        Text(monitor.scanStatus)
                             .font(.caption)
                             .foregroundColor(.secondary)
                     }
@@ -501,7 +501,7 @@ struct APBarRow: View {
                             .foregroundColor(.secondary.opacity(0.7))
                         
                         if ap.isCurrent {
-                            Text("connected")
+                            Text("connected by macOS")
                                 .font(.system(size: 8, weight: .semibold))
                                 .foregroundColor(.green)
                                 .padding(.horizontal, 4)
@@ -595,9 +595,6 @@ struct SettingsSection: View {
     @ObservedObject var monitor: WiFiMonitor
     @StateObject private var loginItem = LoginItemManager()
     @State private var pollIntervalValue: Double = 5
-    @State private var scanIntervalValue: Double = 30
-    @State private var scanOnWeakSignalEnabled: Bool = true
-    @State private var weakSignalThresholdValue: Double = -70
     
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -617,7 +614,7 @@ struct SettingsSection: View {
                 get: { monitor.preferredModeEnabled },
                 set: { monitor.setPreferredModeEnabled($0) }
             )) {
-                Text("Prefer starred APs")
+                Text("Show preferred AP status")
                     .font(.caption)
             }
             .toggleStyle(.switch)
@@ -638,7 +635,7 @@ struct SettingsSection: View {
                     set: { monitor.setPreferredMinimumRSSI(Int($0)) }
                 ), in: -90 ... -40, step: 1)
                 .controlSize(.small)
-                Text("Below this signal level, an AP is no longer preferred. If none qualify, macOS manages WiFi normally.")
+                Text("Preference preview only. This build never forces an association. Stars and signal limits are saved.")
                     .font(.caption2)
                     .foregroundColor(.secondary)
 
@@ -677,72 +674,12 @@ struct SettingsSection: View {
                 Slider(value: $pollIntervalValue, in: 1...10, step: 1)
                     .controlSize(.small)
                     .onChange(of: pollIntervalValue) { _, newValue in
-                        monitor.applyIntervals(pollInterval: newValue, scanInterval: scanIntervalValue)
+                        monitor.applyPollInterval(newValue)
                     }
                 
                 Text("How often to read signal/noise (lower = more responsive)")
                     .font(.caption2)
                     .foregroundColor(.secondary)
-            }
-            
-            VStack(alignment: .leading, spacing: 4) {
-                HStack {
-                    Text("Scan interval:")
-                        .font(.caption)
-                    Spacer()
-                    Text("\(Int(scanIntervalValue))s")
-                        .font(.caption)
-                        .monospacedDigit()
-                        .foregroundColor(.secondary)
-                }
-                
-                Slider(value: $scanIntervalValue, in: 10...120, step: 10)
-                    .controlSize(.small)
-                    .onChange(of: scanIntervalValue) { _, newValue in
-                        monitor.applyIntervals(pollInterval: pollIntervalValue, scanInterval: newValue)
-                    }
-                
-                Text("How often to scan for access points (higher = less battery use)")
-                    .font(.caption2)
-                    .foregroundColor(.secondary)
-            }
-            
-            Divider()
-            
-            Toggle(isOn: $scanOnWeakSignalEnabled) {
-                Text("Scan when signal is weak")
-                    .font(.caption)
-            }
-            .toggleStyle(.switch)
-            .controlSize(.small)
-            .onChange(of: scanOnWeakSignalEnabled) { _, newValue in
-                monitor.scanOnWeakSignalEnabled = newValue
-                monitor.saveSettings()
-            }
-            
-            if scanOnWeakSignalEnabled {
-                VStack(alignment: .leading, spacing: 4) {
-                    HStack {
-                        Text("Weak signal threshold:")
-                            .font(.caption)
-                        Spacer()
-                        Text("\(Int(weakSignalThresholdValue)) dBm")
-                            .font(.caption)
-                            .monospacedDigit()
-                            .foregroundColor(.secondary)
-                    }
-                    
-                    Slider(value: $weakSignalThresholdValue, in: -90...(-50), step: 5)
-                        .controlSize(.small)
-                        .onChange(of: weakSignalThresholdValue) { _, newValue in
-                            monitor.weakSignalThreshold = Int(newValue)
-                            monitor.saveSettings()
-                        }
-                    
-                    Text("When current signal drops below this, trigger an immediate scan (rate-limited)")
-                        .font(.caption2)
-                        .foregroundColor(.secondary)
-                }
             }
             
             HStack(spacing: 8) {
@@ -763,9 +700,6 @@ struct SettingsSection: View {
         .padding(.top, 6)
         .onAppear {
             pollIntervalValue = Double(max(1, monitor.pollInterval))
-            scanIntervalValue = Double(max(10, monitor.scanInterval))
-            scanOnWeakSignalEnabled = monitor.scanOnWeakSignalEnabled
-            weakSignalThresholdValue = Double(monitor.weakSignalThreshold)
         }
     }
 }

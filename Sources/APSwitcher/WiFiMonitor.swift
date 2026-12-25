@@ -1,7 +1,6 @@
 import Foundation
 import Combine
 import CoreWLAN
-import Security
 import CoreLocation
 
 class WiFiMonitor: ObservableObject {
@@ -21,13 +20,8 @@ class WiFiMonitor: ObservableObject {
     @Published var isRoaming: Bool = false
     @Published private(set) var preferredMinimumRSSI: Int = -70
     @Published var pollInterval: TimeInterval = 5
-    @Published var scanInterval: TimeInterval = 30
-    @Published var scanOnWeakSignalEnabled: Bool = true
-    /// Trigger an immediate scan when current RSSI is <= this threshold.
-    @Published var weakSignalThreshold: Int = -70
-    /// If enabled, the app may read the Wi‑Fi password from Keychain as a fallback during roaming.
-    /// Disabled by default to avoid password prompts on launch.
-    @Published var allowKeychainPasswordFallback: Bool = false
+    @Published private(set) var scanStatus = "Select Scan APs to discover nearby access points."
+    @Published private(set) var scanInFlight = false
     @Published var roamHistory: [RoamEvent] = []
     @Published var availableAPs: [AccessPoint] = []
     @Published var signalHistory: [SignalSample] = []
@@ -36,19 +30,11 @@ class WiFiMonitor: ObservableObject {
     
     
     private var timer: Timer?
-    private var scanTimer: Timer?
-    private var roamCooldownUntil: Date = Date.distantPast
-    private let roamCooldownDuration: TimeInterval = 30
     private let wifiClient = CWWiFiClient.shared()
     private let clLocationManager = CLLocationManager()
     private let historyWindow: TimeInterval = 5 * 60
-    private var didKickoffScanAfterLocation = false
     private var scanGeneration: Int = 0
-    private var scanInFlight = false
     private var timersPaused = false
-    private let weakSignalScanCooldown: TimeInterval = 15
-    private var lastWeakSignalScanRequest: Date = .distantPast
-    private var lastScanNetworksByBSSID: [String: CWNetwork] = [:]
     
     private struct DifferentialSnapshot {
         let date: Date
@@ -156,50 +142,37 @@ class WiFiMonitor: ObservableObject {
     }
     
     var preferenceStatus: String {
-        guard monitoringEnabled, preferredModeEnabled else { return "macOS in control" }
-        guard !preferredBSSIDs.isEmpty else { return "No preferred APs selected" }
-        if isRoaming { return "Connecting to preferred AP…" }
-        if isConnected, hasLocationAccess, preferredBSSIDs.contains(bssid),
-           signalStrength >= preferredMinimumRSSI {
-            return "Preferred AP connected"
+        guard monitoringEnabled else { return "Monitoring off · macOS in control" }
+        if preferredModeEnabled && isConnected && preferredBSSIDs.contains(bssid) {
+            return signalStrength >= preferredMinimumRSSI
+                ? "Connected to a starred AP · macOS in control"
+                : "Starred AP below minimum · macOS in control"
         }
-        return "macOS in control · watching for preferred APs"
+        return "Safe mode · macOS in control; association disabled"
     }
 
     func setPreferred(_ preferred: Bool, forBSSID id: String) {
         guard !id.isEmpty, id != "Unknown" else { return }
-        if preferred { preferredBSSIDs.insert(id) }
-        else { preferredBSSIDs.remove(id) }
+        var updated = preferredBSSIDs
+        if preferred { updated.insert(id) }
+        else { updated.remove(id) }
+        preferredBSSIDs = updated
         saveSettings()
-        if preferred { scanForAPs() }
     }
 
     func setPreferredModeEnabled(_ enabled: Bool) {
         preferredModeEnabled = enabled
         saveSettings()
-        if enabled { scanForAPs() }
     }
 
     func setPreferredMinimumRSSI(_ value: Int) {
         preferredMinimumRSSI = min(-40, max(-90, value))
         saveSettings()
-        scanForAPs()
     }
 
-    /// Only evaluate a newly completed scan. No RSSI-based switching to unmarked APs.
-    private func evaluatePreferredAPs() {
-        guard monitoringEnabled, preferredModeEnabled, !timersPaused, isConnected,
-              hasLocationAccess, !isRoaming, !bssid.isEmpty,
-              Date() >= roamCooldownUntil else { return }
-        let candidates = sameNetworkAPs.map {
-            PreferredAPPolicy.Candidate(bssid: $0.bssid, rssi: $0.rssi)
-        }
-        guard let target = PreferredAPPolicy.target(
-            candidates: candidates, preferred: preferredBSSIDs,
-            currentBSSID: bssid, currentRSSI: signalStrength,
-            minimumRSSI: preferredMinimumRSSI
-        ), let ap = sameNetworkAPs.first(where: { $0.bssid == target }) else { return }
-        roamToAP(ap)
+    private func clearScanResults() {
+        availableAPs = []
+        differentialSnapshot = nil
     }
 
     /// Delta (dB) between best and next-best AP on this network.
@@ -232,9 +205,7 @@ class WiFiMonitor: ObservableObject {
     init() {
         UserDefaults.standard.register(defaults: [
             "monitoringEnabled": true,
-            "preferredModeEnabled": true,
-            "scanOnWeakSignalEnabled": true,
-            "allowKeychainPasswordFallback": false
+            "preferredModeEnabled": true
         ])
         loadSettings()
         if monitoringEnabled {
@@ -245,60 +216,47 @@ class WiFiMonitor: ObservableObject {
     func startMonitoring() {
         guard monitoringEnabled else { return }
         checkWiFi()
-        scanForAPs()
         rescheduleTimers()
     }
-    
+
     func stopMonitoring() {
         timer?.invalidate()
         timer = nil
-        scanTimer?.invalidate()
-        scanTimer = nil
         scanGeneration &+= 1
+        clearScanResults()
+        scanStatus = "Monitoring off."
     }
-    
+
     func pauseTimers() {
         timersPaused = true
         scanGeneration &+= 1
         timer?.invalidate()
         timer = nil
-        scanTimer?.invalidate()
-        scanTimer = nil
+        if scanInFlight { scanStatus = "Scan results discarded. Scan again if needed." }
     }
-    
+
     func resumeTimers() {
         timersPaused = false
         if monitoringEnabled {
             rescheduleTimers()
-            scanForAPs()
+            checkWiFi()
         }
     }
-    
+
     private func rescheduleTimers() {
-        guard monitoringEnabled else { return }
-        let poll = max(1, pollInterval)
-        let scan = max(5, scanInterval)
-        
+        guard monitoringEnabled, !timersPaused else { return }
         timer?.invalidate()
-        timer = Timer.scheduledTimer(withTimeInterval: poll, repeats: true) { [weak self] _ in
+        timer = Timer.scheduledTimer(withTimeInterval: max(1, pollInterval), repeats: true) { [weak self] _ in
             self?.checkWiFi()
         }
-        
-        scanTimer?.invalidate()
-        scanTimer = Timer.scheduledTimer(withTimeInterval: scan, repeats: true) { [weak self] _ in
-            self?.scanForAPs()
-        }
     }
-    
-    func applyIntervals(pollInterval: TimeInterval, scanInterval: TimeInterval) {
-        self.pollInterval = max(1, pollInterval)
-        self.scanInterval = max(5, scanInterval)
+
+    func applyPollInterval(_ value: TimeInterval) {
+        pollInterval = max(1, value)
         saveSettings()
-        if monitoringEnabled {
-            rescheduleTimers()
-        }
+        rescheduleTimers()
     }
-    
+
     func setMonitoringEnabled(_ enabled: Bool) {
         monitoringEnabled = enabled
         saveSettings()
@@ -310,92 +268,58 @@ class WiFiMonitor: ObservableObject {
     }
     
     func checkWiFi() {
-        guard monitoringEnabled else { return }
+        guard monitoringEnabled, !timersPaused, !scanInFlight else { return }
         lastCheckTime = Date()
-
+        let previousSSID = ssid
         let auth = clLocationManager.authorizationStatus
         locationAuthorized = (auth == .authorizedAlways || auth == .authorized || auth.rawValue == 4)
-        
-        guard let interface = wifiClient.interface() else {
-            isConnected = false
-            ssid = "No WiFi Interface"
-            bssid = ""
-            hasLocationAccess = false
-            signalStrength = 0
-            return
-        }
-        
-        let rssi = interface.rssiValue()
-        let noise = interface.noiseMeasurement()
-        let ch = interface.wlanChannel()
-        
-        if rssi == 0 && ch == nil {
-            isConnected = false
-            ssid = "Not Connected"
-            bssid = ""
-            hasLocationAccess = false
-            didKickoffScanAfterLocation = false
-            signalStrength = 0
-            noiseLevel = 0
-            channel = 0
-            return
-        }
-        
-        signalStrength = rssi
-        noiseLevel = noise
-        isConnected = true
-        
-        if let wlanCh = ch {
-            channel = wlanCh.channelNumber
-            channelBand = bandName(for: wlanCh)
-        }
-        
-        // SSID/BSSID require Location Services
-        if let currentSSID = interface.ssid() {
-            ssid = currentSSID
-            hasLocationAccess = true
-        } else {
-            hasLocationAccess = false
-            didKickoffScanAfterLocation = false
-            if ssid == "Unknown" || ssid == "Not Connected" {
-                ssid = "WiFi (\(channelBand))"
-            }
-        }
-        
-        bssid = interface.bssid() ?? ""
 
-        // Intentionally do NOT touch Keychain automatically on launch.
-        
-        // As soon as Location access becomes available, kick off a scan immediately
-        // (don't wait for the next scan timer tick).
-        if monitoringEnabled && hasLocationAccess && !didKickoffScanAfterLocation {
-            didKickoffScanAfterLocation = true
-            scanForAPs()
+        guard let interface = wifiClient.interface() else {
+            resetConnection("No WiFi Interface")
+            return
         }
-        
-        // If signal is weak, trigger a scan immediately (rate-limited) so we can
-        // re-evaluate other AP strengths without waiting for the next scan tick.
-        if monitoringEnabled,
-           scanOnWeakSignalEnabled,
-           hasLocationAccess,
-           isConnected,
-           signalStrength <= weakSignalThreshold {
-            let now = Date()
-            if now.timeIntervalSince(lastWeakSignalScanRequest) >= weakSignalScanCooldown,
-               now.timeIntervalSince(lastScanTime) >= weakSignalScanCooldown {
-                lastWeakSignalScanRequest = now
-                scanForAPs()
-            }
+        let rssi = interface.rssiValue()
+        let ch = interface.wlanChannel()
+        let currentSSID = interface.ssid()
+        let currentBSSID = interface.bssid()
+        guard rssi != 0, ch != nil else {
+            resetConnection("Not Connected")
+            return
         }
-        
-        let sample = SignalSample(date: Date(), rssi: rssi, noise: noise)
-        signalHistory.append(sample)
+        signalStrength = rssi
+        noiseLevel = interface.noiseMeasurement()
+        channel = ch?.channelNumber ?? 0
+        channelBand = ch.map { bandName(for: $0) } ?? ""
+        isConnected = true
+        hasLocationAccess = currentSSID != nil
+        ssid = currentSSID ?? "WiFi (\(channelBand))"
+        bssid = currentBSSID ?? ""
+        if previousSSID != ssid || !hasLocationAccess || bssid.isEmpty {
+            clearScanResults()
+            scanStatus = "Select Scan APs to discover nearby access points."
+        }
+        if hasLocationAccess, !bssid.isEmpty, !availableAPs.contains(where: { $0.bssid == bssid }) {
+            availableAPs.append(AccessPoint(ssid: ssid, bssid: bssid, rssi: rssi,
+                channel: channel, band: channelBand, isCurrent: true))
+        }
+        signalHistory.append(SignalSample(date: Date(), rssi: rssi, noise: noiseLevel))
         if signalHistory.count > maxHistorySamples {
             signalHistory.removeFirst(signalHistory.count - maxHistorySamples)
         }
-        
         refreshCurrentAPFlag()
-        
+    }
+
+    private func resetConnection(_ label: String) {
+        isConnected = false
+        ssid = label
+        bssid = ""
+        hasLocationAccess = false
+        signalStrength = 0
+        noiseLevel = 0
+        channel = 0
+        channelBand = ""
+        clearScanResults()
+        scanStatus = "Not connected. Rejoin WiFi using macOS."
     }
 
     private func bandName(for channel: CWChannel) -> String {
@@ -407,175 +331,68 @@ class WiFiMonitor: ObservableObject {
         }
     }
 
+    /// Only called by the explicit Scan APs button. No association is performed.
     func scanForAPs() {
-        guard monitoringEnabled, !timersPaused, !scanInFlight, !isRoaming else { return }
-        
-        let auth = clLocationManager.authorizationStatus
-        locationAuthorized = (auth == .authorizedAlways || auth == .authorized || auth.rawValue == 4 || hasLocationAccess)
-        guard locationAuthorized else { return }
-        guard let interface = wifiClient.interface() else { return }
-        
+        guard monitoringEnabled, !timersPaused, !scanInFlight else { return }
+        checkWiFi()
+        guard isConnected, hasLocationAccess, !bssid.isEmpty,
+              let interface = wifiClient.interface(),
+              let capturedSSID = interface.ssid() else {
+            scanStatus = "Connect to WiFi and grant Location access before scanning."
+            return
+        }
         scanInFlight = true
+        scanStatus = "Scanning for access points…"
         lastScanTime = Date()
         let generation = scanGeneration
-        let capturedSSID = interface.ssid()
-        let capturedSignal = signalStrength
-        DispatchQueue.global(qos: .background).async { [weak self] in
+        DispatchQueue.global(qos: .utility).async { [weak self] in
             guard let self = self else { return }
-            
             do {
-                // Always use a passive (nil) scan. Directed scans
-                // (scanForNetworks(withName:)) send probe requests for a
-                // specific SSID, but many routers/APs silently ignore them
-                // and return 0 results. A passive scan listens for beacons
-                // from all networks and reliably finds nearby APs.
                 let networks = try interface.scanForNetworks(withName: nil)
-                let currentBSSID = interface.bssid() ?? ""
-                let currentChannel = interface.wlanChannel()?.channelNumber ?? 0
-                
-                var aps: [AccessPoint] = []
-                var networksByBSSID: [String: CWNetwork] = [:]
-                
+                var byBSSID: [String: AccessPoint] = [:]
                 for network in networks {
-                    if let bssid = network.bssid, !bssid.isEmpty {
-                        networksByBSSID[bssid] = network
-                    }
+                    guard network.ssid == capturedSSID,
+                          let id = network.bssid, !id.isEmpty else { continue }
                     let ch = network.wlanChannel
-                    let chNum = ch?.channelNumber ?? 0
-                    let band: String
-                    if let c = ch {
-                        band = self.bandName(for: c)
-                    } else {
-                        band = "?"
-                    }
-                    
-                    let isCurrent: Bool
-                    if !currentBSSID.isEmpty, let nBSSID = network.bssid, !nBSSID.isEmpty {
-                        isCurrent = nBSSID == currentBSSID
-                    } else {
-                        isCurrent = chNum == currentChannel && network.rssiValue == capturedSignal
-                    }
-                    
-                    let ap = AccessPoint(
-                        ssid: network.ssid ?? "Hidden",
-                        bssid: network.bssid ?? "Unknown",
-                        rssi: network.rssiValue,
-                        channel: chNum,
-                        band: band,
-                        isCurrent: isCurrent
-                    )
-                    aps.append(ap)
+                    let ap = AccessPoint(ssid: capturedSSID, bssid: id,
+                        rssi: network.rssiValue, channel: ch?.channelNumber ?? 0,
+                        band: ch.map { self.bandName(for: $0) } ?? "?", isCurrent: false)
+                    if let existing = byBSSID[id], existing.rssi >= ap.rssi { continue }
+                    byBSSID[id] = ap
                 }
-                
-                // Deduplicate by BSSID (keep strongest signal)
-                var seen: [String: Int] = [:]
-                var deduped: [AccessPoint] = []
-                for ap in aps {
-                    if let idx = seen[ap.bssid] {
-                        if ap.rssi > deduped[idx].rssi {
-                            deduped[idx] = ap
-                        }
-                    } else {
-                        seen[ap.bssid] = deduped.count
-                        deduped.append(ap)
-                    }
-                }
-                aps = deduped
-                
-                aps.sort {
-                    if $0.channel != $1.channel {
-                        return $0.channel < $1.channel
-                    }
-                    return $0.bssid < $1.bssid
-                }
-                
+                let results = byBSSID.values.sorted { $0.channel == $1.channel
+                    ? $0.bssid < $1.bssid : $0.channel < $1.channel }
                 DispatchQueue.main.async {
-                    defer { self.scanInFlight = false }
+                    self.scanInFlight = false
                     guard self.monitoringEnabled, !self.timersPaused,
-                          self.scanGeneration == generation, !self.isRoaming,
-                          capturedSSID != nil, interface.ssid() == capturedSSID else { return }
+                          self.scanGeneration == generation else { return }
                     self.checkWiFi()
-                    guard self.ssid == capturedSSID, self.hasLocationAccess else { return }
-                    self.availableAPs = aps
-                    self.lastScanNetworksByBSSID = networksByBSSID
-                    
-                    // Update differential snapshot from the scan results (same-network only).
-                    let same = aps.filter { $0.ssid == self.ssid }
-                        .sorted { $0.rssi > $1.rssi }
-                    if same.count >= 2,
-                       let bestBSSID = same[0].bssid as String?,
-                       let secondBSSID = same[1].bssid as String? {
-                        self.differentialSnapshot = DifferentialSnapshot(
-                            date: Date(),
-                            ssid: self.ssid,
-                            bestBSSID: bestBSSID,
-                            bestRSSI: same[0].rssi,
-                            secondBSSID: secondBSSID,
-                            secondRSSI: same[1].rssi
-                        )
-                    } else {
-                        self.differentialSnapshot = nil
+                    guard self.isConnected, self.ssid == capturedSSID, self.hasLocationAccess else {
+                        self.scanStatus = "Connection changed during scan. Results discarded."
+                        return
                     }
-
+                    self.availableAPs = results
+                    if !self.availableAPs.contains(where: { $0.bssid == self.bssid }), !self.bssid.isEmpty {
+                        self.availableAPs.append(AccessPoint(ssid: self.ssid, bssid: self.bssid,
+                            rssi: self.signalStrength, channel: self.channel, band: self.channelBand, isCurrent: true))
+                    }
                     self.refreshCurrentAPFlag()
-                    self.evaluatePreferredAPs()
+                    let sorted = self.availableAPs.sorted { $0.rssi > $1.rssi }
+                    if sorted.count >= 2 {
+                        self.differentialSnapshot = DifferentialSnapshot(date: Date(), ssid: capturedSSID,
+                            bestBSSID: sorted[0].bssid, bestRSSI: sorted[0].rssi,
+                            secondBSSID: sorted[1].bssid, secondRSSI: sorted[1].rssi)
+                    } else { self.differentialSnapshot = nil }
+                    self.scanStatus = results.isEmpty ? "No additional APs found." : "Scan complete."
                 }
             } catch {
-                print("Scan error: \(error)")
-                DispatchQueue.main.async { self.scanInFlight = false }
-            }
-        }
-    }
-
-    private func roamToAP(_ ap: AccessPoint) {
-        guard monitoringEnabled, preferredModeEnabled, !isRoaming,
-              let interface = wifiClient.interface(), ap.ssid == ssid,
-              preferredBSSIDs.contains(ap.bssid), ap.rssi >= preferredMinimumRSSI,
-              !ap.bssid.isEmpty, ap.bssid != "Unknown", ap.bssid != bssid,
-              let targetNetwork = lastScanNetworksByBSSID[ap.bssid] else { return }
-        let oldBSSID = bssid
-        let oldSignal = signalStrength
-        let targetBSSID = ap.bssid
-        let capturedSSID = ssid
-        let allowFallback = allowKeychainPasswordFallback
-        isRoaming = true
-        roamCooldownUntil = Date().addingTimeInterval(roamCooldownDuration)
-
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            guard let self = self else { return }
-            var verified = false
-            do {
-                // Do not change networks if macOS already roamed while this was queued.
-                if interface.ssid() == capturedSSID, interface.bssid() == oldBSSID {
-                    try self.associatePreferSavedCredentials(interface: interface,
-                        network: targetNetwork, ssid: capturedSSID, allowFallback: allowFallback)
-                    // CoreWLAN can return before the requested BSSID is visible.
-                    for _ in 0..<15 {
-                        if interface.ssid() == capturedSSID, interface.bssid() == targetBSSID {
-                            verified = true
-                            break
-                        }
-                        Thread.sleep(forTimeInterval: 0.2)
-                    }
+                let message = error.localizedDescription
+                DispatchQueue.main.async {
+                    self.scanInFlight = false
+                    guard self.monitoringEnabled, self.scanGeneration == generation else { return }
+                    self.checkWiFi()
+                    self.scanStatus = "Scan failed: \(message)"
                 }
-            } catch {
-                print("Roam error: \(error)")
-            }
-            let confirmed = verified
-            DispatchQueue.main.async {
-                self.checkWiFi()
-                if confirmed, self.monitoringEnabled, self.ssid == capturedSSID,
-                   self.bssid == targetBSSID {
-                    self.roamHistory.insert(RoamEvent(date: Date(), fromBSSID: oldBSSID,
-                        toBSSID: targetBSSID, signalBefore: oldSignal,
-                        signalAfter: self.signalStrength), at: 0)
-                    self.roamHistory = Array(self.roamHistory.prefix(20))
-                    self.roamCooldownUntil = Date().addingTimeInterval(self.roamCooldownDuration)
-                } else {
-                    print("Preferred AP association not verified: \(targetBSSID)")
-                    self.roamCooldownUntil = Date().addingTimeInterval(60)
-                }
-                self.isRoaming = false
             }
         }
     }
@@ -594,81 +411,6 @@ class WiFiMonitor: ObservableObject {
         }
     }
 
-    private func getWiFiPassword(for ssid: String) -> String? {
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: "AirPort",
-            kSecAttrAccount as String: ssid,
-            kSecReturnData as String: true,
-            kSecMatchLimit as String: kSecMatchLimitOne
-        ]
-        
-        var result: AnyObject?
-        let status = SecItemCopyMatching(query as CFDictionary, &result)
-        
-        if status == errSecSuccess, let data = result as? Data {
-            return String(data: data, encoding: .utf8)
-        }
-        return nil
-    }
-    
-    private func associatePreferSavedCredentials(interface: CWInterface, network: CWNetwork, ssid: String, allowFallback: Bool) throws {
-        // First try roaming without any password. For a network we're already on,
-        // credentials should already be saved and macOS can roam without prompting.
-        var firstError: Error?
-        do {
-            try interface.associate(to: network, password: nil)
-            return
-        } catch {
-            // Fall back to cached/passworded association if needed.
-            firstError = error
-        }
-        
-        guard allowFallback else {
-            if let firstError { throw firstError }
-            try interface.associate(to: network, password: nil)
-            return
-        }
-        
-        if let password = getWiFiPassword(for: ssid) {
-            try interface.associate(to: network, password: password)
-            return
-        }
-        
-        // Last resort: rethrow an error from a passwordless attempt
-        if let firstError { throw firstError }
-        try interface.associate(to: network, password: nil)
-    }
-    
-    func restartWiFi() {
-        var interfaceName = "en0"
-        if let interface = wifiClient.interface(), let name = interface.interfaceName {
-            interfaceName = name
-        }
-        
-        let offTask = Process()
-        offTask.executableURL = URL(fileURLWithPath: "/usr/sbin/networksetup")
-        offTask.arguments = ["-setairportpower", interfaceName, "off"]
-        
-        do {
-            try offTask.run()
-            offTask.waitUntilExit()
-            Thread.sleep(forTimeInterval: 2)
-            
-            let onTask = Process()
-            onTask.executableURL = URL(fileURLWithPath: "/usr/sbin/networksetup")
-            onTask.arguments = ["-setairportpower", interfaceName, "on"]
-            try onTask.run()
-            onTask.waitUntilExit()
-        } catch {
-            print("Error restarting WiFi: \(error)")
-        }
-    }
-    
-    func manualRestart() {
-        restartWiFi()
-    }
-    
     // MARK: - AP Naming
     
     /// Map of BSSID -> friendly name, persisted in UserDefaults
@@ -708,8 +450,6 @@ class WiFiMonitor: ObservableObject {
         monitoringEnabled = UserDefaults.standard.bool(forKey: "monitoringEnabled")
         preferredModeEnabled = UserDefaults.standard.bool(forKey: "preferredModeEnabled")
         preferredBSSIDs = Set(UserDefaults.standard.stringArray(forKey: "preferredBSSIDs") ?? [])
-        scanOnWeakSignalEnabled = UserDefaults.standard.bool(forKey: "scanOnWeakSignalEnabled")
-        allowKeychainPasswordFallback = UserDefaults.standard.bool(forKey: "allowKeychainPasswordFallback")
         if let saved = UserDefaults.standard.object(forKey: "preferredMinimumRSSI") as? Int {
             preferredMinimumRSSI = min(-40, max(-90, saved))
         }
@@ -719,14 +459,8 @@ class WiFiMonitor: ObservableObject {
         if let savedPoll = UserDefaults.standard.object(forKey: "pollInterval") as? Double {
             pollInterval = max(1, savedPoll)
         }
-        if let savedScan = UserDefaults.standard.object(forKey: "scanInterval") as? Double {
-            scanInterval = max(5, savedScan)
-        }
-        if let savedWeak = UserDefaults.standard.object(forKey: "weakSignalThreshold") as? Int {
-            weakSignalThreshold = savedWeak
-        }
     }
-    
+
     func saveSettings() {
         UserDefaults.standard.set(monitoringEnabled, forKey: "monitoringEnabled")
         UserDefaults.standard.set(preferredMinimumRSSI, forKey: "preferredMinimumRSSI")
@@ -734,9 +468,5 @@ class WiFiMonitor: ObservableObject {
         UserDefaults.standard.set(preferredBSSIDs.sorted(), forKey: "preferredBSSIDs")
         UserDefaults.standard.set(apNames, forKey: "apNames")
         UserDefaults.standard.set(pollInterval, forKey: "pollInterval")
-        UserDefaults.standard.set(scanInterval, forKey: "scanInterval")
-        UserDefaults.standard.set(scanOnWeakSignalEnabled, forKey: "scanOnWeakSignalEnabled")
-        UserDefaults.standard.set(weakSignalThreshold, forKey: "weakSignalThreshold")
-        UserDefaults.standard.set(allowKeychainPasswordFallback, forKey: "allowKeychainPasswordFallback")
     }
 }
