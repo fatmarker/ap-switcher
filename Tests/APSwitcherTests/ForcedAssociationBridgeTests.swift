@@ -191,6 +191,19 @@ final class ForcedAssociationBridgeTests: XCTestCase {
         XCTAssertEqual(mock.invocationCount, 1)
     }
 
+    func testAutoJoinDryRunRejectsMissingCoreWiFiGetter() {
+        let report = APSWInspectAutoJoinParameters(NSObject(), "en0")
+        XCTAssertTrue(report.hasPrefix("FAIL:"), report)
+        XCTAssertTrue(report.contains("CWInterface.corewifi getter"), report)
+        XCTAssertTrue(report.contains("No AutoJoin request submitted"), report)
+    }
+
+    func testAutoJoinDryRunRejectsEmptyInterfaceName() {
+        let report = APSWInspectAutoJoinParameters(NSObject(), "")
+        XCTAssertTrue(report.hasPrefix("FAIL:"), report)
+        XCTAssertTrue(report.contains("No AutoJoin request submitted"), report)
+    }
+
     func testMissingSelectorsAreRejectedWithoutInvocation() {
         let object = NSObject()
         XCTAssertNotNil(APSWForcedAssociationAvailability(object, true))

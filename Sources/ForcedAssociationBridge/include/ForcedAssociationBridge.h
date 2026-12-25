@@ -40,4 +40,8 @@ FOUNDATION_EXPORT NSString * _Nullable APSWSubmitNativeEAPOLAssociation(
 // Read only timestamp-filtered roam history for the original SSID. No scans or mutations.
 FOUNDATION_EXPORT NSString *APSWReadNativeRoamHistory(NSObject *interface,
     NSData *expectedSSID, NSDate *startedAt, NSDate *endedAt);
+// AutoJoin local preflight: verify interface identity, selector ABI and
+// local best/manual parameter labels. Never submit a request.
+FOUNDATION_EXPORT NSString *APSWInspectAutoJoinParameters(NSObject *interface,
+    NSString *expectedInterfaceName);
 NS_ASSUME_NONNULL_END

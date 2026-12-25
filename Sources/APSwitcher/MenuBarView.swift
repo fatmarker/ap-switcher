@@ -301,6 +301,22 @@ struct MenuBarView: View {
             Divider()
             VStack(alignment: .leading, spacing: 6) {
                 HStack {
+                    Text("AutoJoin dry run")
+                        .font(.caption)
+                        .fontWeight(.medium)
+                    Spacer()
+                    Button("Inspect AutoJoin") { monitor.inspectAutoJoin() }
+                        .controlSize(.small)
+                        .disabled(!monitor.canInspectAutoJoin)
+                }
+                Text("Local best/manual parameter inspection. Enable CoreWiFi dry run first. No scan or connection request.")
+                    .font(.caption2)
+                    .foregroundColor(.secondary)
+            }
+
+            Divider()
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
                     Text("Passive roaming recorder")
                         .font(.caption)
                         .fontWeight(.medium)

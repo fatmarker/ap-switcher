@@ -561,6 +561,69 @@ class WiFiMonitor: ObservableObject {
         return ProcessInfo.processInfo.systemUptime - completed <= scanLifetime
     }
 
+    var canInspectAutoJoin: Bool {
+        monitoringEnabled && !timersPaused && !scanInFlight && !isRoaming &&
+        !associationLockedOut && !passiveRecordingActive && coreWiFiDryRunEnabled &&
+        isConnected && hasLocationAccess && !bssid.isEmpty
+    }
+
+    /// Independent local preflight; no selected AP or scan required.
+    /// No path from this method to any AutoJoin or association submission.
+    func inspectAutoJoin() {
+        guard canInspectAutoJoin else { return }
+        checkWiFi()
+        guard canInspectAutoJoin, let interface = wifiClient.interface(),
+              let name = interface.interfaceName, let originalSSID = interface.ssid(),
+              let originalBSSID = interface.bssid(), originalSSID == ssid,
+              originalBSSID == bssid else {
+            associationStatus = "AutoJoin dry run not started: connection identity unavailable or changed."
+            return
+        }
+        let attempt = ManualAssociationAttempt()
+        associationAttempt = attempt
+        isRoaming = true
+        associationStatus = "Inspecting local AutoJoin best/manual parameters…"
+        lastAssociationReport = ""
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self = self else { return }
+            let security = interface.security()
+            let details: String
+            if attempt.isCancelled || interface.ssid() != originalSSID ||
+                interface.bssid() != originalBSSID {
+                details = "FAIL: Original link changed or inspection cancelled."
+            } else {
+                details = APSWInspectAutoJoinParameters(interface, name)
+            }
+            let observed = interface.bssid()
+            let unchanged = interface.ssid() == originalSSID &&
+                observed == originalBSSID && interface.security() == security
+            let passed = details.hasPrefix("PASS:") && unchanged && !attempt.isCancelled
+            let report = [
+                "Time: \(ISO8601DateFormatter().string(from: Date()))",
+                "OS: \(ProcessInfo.processInfo.operatingSystemVersionString)",
+                "Mode: AutoJoin DRY RUN — no request submitted",
+                "Interface: \(name)",
+                "Original BSSID: \(originalBSSID)",
+                "Security: \(AssociationSecurity.label(for: security))",
+                details,
+                "Observed after inspection: \(observed ?? "unavailable")",
+                "Original link identity unchanged at final check: \(unchanged ? "yes" : "no")",
+                "Outcome: \(passed ? "Dry-run preflight passed" : "Dry-run preflight incomplete or failed")",
+                "No scan, profile lookup, credentials, gateway probes, or association requested."
+            ].joined(separator: "\n")
+            DispatchQueue.main.async {
+                guard self.associationAttempt === attempt else { return }
+                self.associationAttempt = nil
+                self.isRoaming = false
+                self.lastAssociationReport = report
+                self.associationStatus = passed
+                    ? "AutoJoin dry run passed. No request submitted."
+                    : "AutoJoin dry run did not pass. No request submitted."
+                self.checkWiFi()
+            }
+        }
+    }
+
     /// Inspect underlying objects and construct LOCAL parameters only.
     /// No credentials, gateway probes, association, or fallback.
     private func inspectCoreWiFi(_ ap: AccessPoint) {

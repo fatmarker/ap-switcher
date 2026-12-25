@@ -671,3 +671,75 @@ NSString *APSWReadNativeRoamHistory(NSObject *interface, NSData *expectedSSID,
         return @"Native roam history unavailable (missing/incompatible getter or exception; details omitted).";
     }
 }
+
+
+// Set only the integer fields of a newly allocated local parameter object.
+// Reuse the same ABI-checked invocation utilities as the other dry runs.
+static void APSWSetAutoJoinInteger(id object, NSString *name, NSInteger value) {
+    SEL sel = NSSelectorFromString(name);
+    NSMethodSignature *sig = APSWCheck(object, sel, "v", 3, @encode(NSInteger));
+    if (!sig) @throw [NSException exceptionWithName:@"APSWInspection" reason:name userInfo:nil];
+    NSInvocation *inv = [NSInvocation invocationWithMethodSignature:sig];
+    inv.target = object; inv.selector = sel;
+    [inv setArgument:&value atIndex:2];
+    [inv invoke];
+}
+
+NSString *APSWInspectAutoJoinParameters(NSObject *interface, NSString *expectedInterfaceName) {
+    NSMutableArray<NSString *> *lines = [NSMutableArray array];
+    NSString *stage = @"CWInterface.corewifi getter";
+    BOOL passed = NO;
+    @try {
+        do {
+            if (!expectedInterfaceName.length ||
+                !APSWCheck(interface, NSSelectorFromString(@"corewifi"), "@", 2, NULL)) break;
+            stage = @"runtime class lookup";
+            Class interfaceClass = NSClassFromString(@"CWFInterface");
+            Class parametersClass = NSClassFromString(@"CWFAutoJoinParameters");
+            if (!interfaceClass || !parametersClass) break;
+            id underlying = APSWGetObject(interface, @"corewifi");
+            stage = @"underlying interface identity";
+            if (![underlying isKindOfClass:interfaceClass] ||
+                ![APSWGetObject(underlying, @"interfaceName") isEqualToString:expectedInterfaceName]) break;
+            [lines addObject:@"Underlying CWFInterface: exact interface name verified"];
+            stage = @"performAutoJoinWithParameters:error: ABI";
+            NSMethodSignature *sig = APSWCheck(underlying,
+                NSSelectorFromString(@"performAutoJoinWithParameters:error:"), @encode(BOOL), 4, "@");
+            if (!sig || sig.methodReturnLength != sizeof(BOOL) ||
+                !APSWIsType([sig getArgumentTypeAtIndex:3], "^@")) break;
+            [lines addObject:@"AutoJoin selector ABI: compatible (NOT invoked)"];
+            stage = @"blank local parameter object";
+            id params = APSWNewLocalObject(parametersClass);
+            if (!params || ![params isKindOfClass:parametersClass]) break;
+            if (APSWGetInteger(params, @"mode") != 0 ||
+                APSWGetInteger(params, @"trigger") != 0 ||
+                APSWGetObject(params, @"preferredChannels") != nil ||
+                APSWGetObject(params, @"targetNetworkProfile") != nil) break;
+            [lines addObject:@"Blank defaults: mode=0; trigger=0; preferredChannels=nil; targetNetworkProfile=nil"];
+            stage = @"local best/manual readback";
+            // Values verified on 15.8.5; also require the expected description
+            // labels on the running OS. Do not infer request validity from this.
+            APSWSetAutoJoinInteger(params, @"setMode:", 2);
+            APSWSetAutoJoinInteger(params, @"setTrigger:", 16);
+            if (APSWGetInteger(params, @"mode") != 2 ||
+                APSWGetInteger(params, @"trigger") != 16 ||
+                APSWGetObject(params, @"preferredChannels") != nil ||
+                APSWGetObject(params, @"targetNetworkProfile") != nil) break;
+            stage = @"local runtime enumeration labels";
+            id description = APSWGetObject(params, @"description");
+            if (![description isKindOfClass:NSString.class] ||
+                [description rangeOfString:@"trigger=manual, mode=best,"].location == NSNotFound) break;
+            [lines addObject:@"Readback: mode=2 (best); trigger=16 (manual)"];
+            [lines addObject:@"Preferred channels: nil (not set)"];
+            [lines addObject:@"Target network profile: nil (not queried, not set)"];
+            [lines addObject:@"No target BSSID specified; selection would be system-controlled."];
+            passed = YES;
+        } while (0);
+    } @catch (NSException *exception) {
+        [lines addObject:@"Runtime inspection raised an exception; details omitted."];
+    }
+    [lines insertObject:(passed ? @"PASS: Local AutoJoin preflight verified."
+        : [NSString stringWithFormat:@"FAIL: AutoJoin preflight at %@.", stage]) atIndex:0];
+    [lines addObject:@"No AutoJoin request submitted. Authorization, operational behavior and authentication continuity remain unverified."];
+    return [lines componentsJoinedByString:@"\n"];
+}
