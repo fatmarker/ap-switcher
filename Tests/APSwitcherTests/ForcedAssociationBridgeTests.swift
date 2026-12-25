@@ -115,6 +115,82 @@ final class ForcedAssociationBridgeTests: XCTestCase {
         XCTAssertTrue(report.contains("No association submitted"))
     }
 
+    private func requireNativeItemFunctions(_ mock: APSWMockAssociation, network: NSObject, ssid: Data) throws {
+        let report = APSWInspectNativeEAPOLReference(mock, network, ssid)
+        if report.contains("FAIL at EAP8021X read-only symbols") {
+            throw XCTSkip("Private EAP8021X reference functions unavailable on this OS.")
+        }
+        XCTAssertTrue(report.contains("Native EAPOL preflight: PASS (local only)"), report)
+        XCTAssertEqual(mock.invocationCount, 0)
+    }
+
+    func testNativeEAPOLLiveMissingSelectorDoesNotCallGate() {
+        var gateCalls = 0
+        XCTAssertNotNil(APSWSubmitNativeEAPOLAssociation(NSObject(), NSObject(), Data([65, 80])) {
+            gateCalls += 1
+            return true
+        })
+        XCTAssertEqual(gateCalls, 0)
+    }
+
+    func testNativeEAPOLLiveCancelledGateDoesNotInvoke() throws {
+        let mock = APSWMockAssociation()
+        let network = NSObject()
+        let ssid = Data([65, 80])
+        try requireNativeItemFunctions(mock, network: network, ssid: ssid)
+        var gateCalls = 0
+        XCTAssertNotNil(APSWSubmitNativeEAPOLAssociation(mock, network, ssid) {
+            gateCalls += 1
+            return false
+        })
+        XCTAssertEqual(gateCalls, 1)
+        XCTAssertEqual(mock.invocationCount, 0)
+    }
+
+    func testNativeEAPOLLiveForwardsExactArgumentsOnce() throws {
+        let mock = APSWMockAssociation()
+        let network = NSObject()
+        let ssid = Data([65, 80])
+        try requireNativeItemFunctions(mock, network: network, ssid: ssid)
+        var gateCalls = 0
+        XCTAssertNil(APSWSubmitNativeEAPOLAssociation(mock, network, ssid) {
+            gateCalls += 1
+            return true
+        })
+        XCTAssertEqual(gateCalls, 1)
+        XCTAssertEqual(mock.invocationCount, 1)
+        XCTAssertTrue(mock.capturedNetwork === network)
+        XCTAssertTrue(mock.capturedItemWasPresent)
+        XCTAssertTrue(mock.capturedIdentityWasNil)
+        XCTAssertNil(mock.capturedUsername)
+        XCTAssertNil(mock.capturedPassword)
+        XCTAssertTrue(mock.capturedForce)
+        XCTAssertFalse(mock.capturedRemember)
+        XCTAssertTrue(mock.capturedErrorPointerWasPresent)
+    }
+
+    func testNativeEAPOLLiveFailureIsSanitizedAndNotRetried() throws {
+        let mock = APSWMockAssociation()
+        let network = NSObject()
+        let ssid = Data([65, 80])
+        try requireNativeItemFunctions(mock, network: network, ssid: ssid)
+        mock.failureMode = 1
+        XCTAssertEqual(APSWSubmitNativeEAPOLAssociation(mock, network, ssid) { true },
+                       "Native EAPOL error APSWMockError (42)")
+        XCTAssertEqual(mock.invocationCount, 1)
+    }
+
+    func testNativeEAPOLLiveExceptionIsSanitizedAndNotRetried() throws {
+        let mock = APSWMockAssociation()
+        let network = NSObject()
+        let ssid = Data([65, 80])
+        try requireNativeItemFunctions(mock, network: network, ssid: ssid)
+        mock.failureMode = 3
+        XCTAssertEqual(APSWSubmitNativeEAPOLAssociation(mock, network, ssid) { true },
+                       "Native EAPOL invocation raised an Objective-C exception; no retry.")
+        XCTAssertEqual(mock.invocationCount, 1)
+    }
+
     func testMissingSelectorsAreRejectedWithoutInvocation() {
         let object = NSObject()
         XCTAssertNotNil(APSWForcedAssociationAvailability(object, true))

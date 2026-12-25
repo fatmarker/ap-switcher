@@ -9,6 +9,7 @@
 @property(nonatomic, readwrite) BOOL capturedIdentityWasNil;
 @property(nonatomic, readwrite) BOOL capturedErrorPointerWasPresent;
 @property(nonatomic, readwrite) BOOL capturedEnterprise;
+@property(nonatomic, readwrite) BOOL capturedItemWasPresent;
 @property(nonatomic, strong, readwrite, nullable) NSObject *capturedNetwork;
 @property(nonatomic, copy, readwrite, nullable) NSString *capturedUsername;
 @property(nonatomic, copy, readwrite, nullable) NSString *capturedPassword;
@@ -16,13 +17,13 @@
 
 struct __EAPOLClientItemID;
 @implementation APSWMockAssociation
-// An ABI fixture only; the native EAPOL dry-run must never call this method.
+// Inert ABI and forwarding fixture; no real interface or authentication.
 - (BOOL)associateToEnterpriseNetwork:(NSObject *)network
                        clientItemID:(struct __EAPOLClientItemID *)item
                            username:(NSString *)username password:(NSString *)password
                            identity:(SecIdentityRef)identity forceBSSID:(BOOL)forceBSSID
                            remember:(BOOL)remember error:(out NSError **)error {
-    (void)item;
+    self.capturedItemWasPresent = item != NULL;
     return [self recordNetwork:network username:username password:password enterprise:YES
                   identityIsNil:identity == NULL forceBSSID:forceBSSID remember:remember error:error];
 }

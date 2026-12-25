@@ -7,7 +7,8 @@
 
 // The observed CWInterface selector takes a CF-style opaque item reference.
 // C prototypes are based on Apple's published EAP8021X configuration headers.
-// Neither this file nor its inspection entry points invoke an association.
+// The inspection entry point never invokes an association. The separate live
+// entry point requires a final caller-supplied submission gate.
 typedef struct __EAPOLClientItemID *APSWItemID;
 typedef APSWItemID (*APSWCreateSSIDItem)(CFDataRef);
 typedef CFDataRef (*APSWGetItemSSID)(APSWItemID);
@@ -69,9 +70,13 @@ static void *APSWLoadEAPOL(void) {
     return handle;
 }
 
-NSString *APSWInspectNativeEAPOLReference(NSObject *interface, NSObject *network,
-                                        NSData *expectedSSID) {
-    NSMutableArray<NSString *> *lines = [NSMutableArray arrayWithObject:@"=== Native EAPOL reference dry run ==="];
+static NSString *APSWNativeOperation(NSObject *interface, NSObject *network,
+                                     NSData *expectedSSID, BOOL live, BOOL (^gate)(void),
+                                     NSString **failureOut) {
+    NSMutableArray<NSString *> *lines = [NSMutableArray arrayWithObject:
+        live ? @"=== Native EAPOL reference submission ===" : @"=== Native EAPOL reference dry run ==="];
+    NSString *failure = nil;
+    BOOL submitted = NO;
     NSString *stage = @"selector ABI";
     BOOL passed = NO;
     APSWItemID item = NULL;
@@ -99,8 +104,8 @@ NSString *APSWInspectNativeEAPOLReference(NSObject *interface, NSObject *network
                 !CFEqual(actual, (__bridge CFDataRef)expectedSSID)) break;
             [lines addObject:@"EAPOLClientItemID: correct CF type and exact SSID bytes verified"];
 
-            // Build and inspect the invocation argument slots. Do not retain or
-            // invoke it; the item reference is released after local readback.
+            // Build and inspect exactly the same arguments in both modes.
+            // Keep the item reference alive through any synchronous invocation.
             stage = @"local argument round trip";
             NSInvocation *inv = [NSInvocation invocationWithMethodSignature:sig];
             inv.target = interface;
@@ -140,14 +145,52 @@ NSString *APSWInspectNativeEAPOLReference(NSObject *interface, NSObject *network
             [lines addObject:@"Argument readback: exact selected network and item reference retained"];
             [lines addObject:@"Argument readback: username=nil; password=nil; identity=nil; forceBSSID=true; remember=false"];
             passed = YES;
+            if (live) {
+                if (!gate || !gate()) {
+                    failure = @"Native EAPOL submission cancelled or original link changed.";
+                    break;
+                }
+                // The only live invocation. No fallback or automatic retry.
+                submitted = YES;
+                [inv invoke];
+                BOOL success = NO;
+                [inv getReturnValue:&success];
+                if (!success) {
+                    failure = error ? [NSString stringWithFormat:@"Native EAPOL error %@ (%ld)",
+                                      error.domain, (long)error.code]
+                                    : @"Native EAPOL returned false without an error.";
+                }
+            }
         } while (0);
     } @catch (NSException *exception) {
-        [lines addObject:@"Native reference inspection raised an exception (details omitted)"];
+        failure = submitted ? @"Native EAPOL invocation raised an Objective-C exception; no retry."
+                            : @"Native EAPOL preflight raised an Objective-C exception; not submitted.";
+        [lines addObject:@"Native reference operation raised an exception (details omitted)"];
     } @finally {
         if (item) CFRelease((CFTypeRef)item);
     }
     [lines addObject:passed ? @"Native EAPOL preflight: PASS (local only)"
         : [NSString stringWithFormat:@"Native EAPOL preflight: FAIL at %@", stage]];
-    [lines addObject:@"No association submitted; no credential lookup or trust changes. Authorization, native credential resolution, trust reuse and target enforcement are unverified."];
+    if (live) {
+        if (!passed && !failure)
+            failure = [NSString stringWithFormat:@"Native EAPOL preflight failed at %@; not submitted.", stage];
+        if (!submitted && !failure) failure = @"Native EAPOL not submitted.";
+        if (failureOut) *failureOut = failure;
+        [lines addObject:submitted ? @"One association invocation attempted." : @"No association submitted."];
+    } else {
+        [lines addObject:@"No association submitted; no credential lookup or trust changes. Authorization, native credential resolution, trust reuse and target enforcement are unverified."];
+    }
     return [lines componentsJoinedByString:@"\n"];
+}
+
+NSString *APSWInspectNativeEAPOLReference(NSObject *interface, NSObject *network,
+                                        NSData *expectedSSID) {
+    return APSWNativeOperation(interface, network, expectedSSID, NO, nil, NULL);
+}
+
+NSString *APSWSubmitNativeEAPOLAssociation(NSObject *interface, NSObject *network,
+                                         NSData *expectedSSID, BOOL (^gate)(void)) {
+    NSString *failure = nil;
+    APSWNativeOperation(interface, network, expectedSSID, YES, gate, &failure);
+    return failure;
 }

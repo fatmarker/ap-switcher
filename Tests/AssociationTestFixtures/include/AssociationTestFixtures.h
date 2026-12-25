@@ -9,6 +9,7 @@ NS_ASSUME_NONNULL_BEGIN
 @property(nonatomic, readonly) BOOL capturedIdentityWasNil;
 @property(nonatomic, readonly) BOOL capturedErrorPointerWasPresent;
 @property(nonatomic, readonly) BOOL capturedEnterprise;
+@property(nonatomic, readonly) BOOL capturedItemWasPresent;
 @property(nonatomic, strong, readonly, nullable) NSObject *capturedNetwork;
 @property(nonatomic, copy, readonly, nullable) NSString *capturedUsername;
 @property(nonatomic, copy, readonly, nullable) NSString *capturedPassword;

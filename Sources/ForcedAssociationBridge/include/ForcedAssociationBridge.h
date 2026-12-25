@@ -29,8 +29,12 @@ FOUNDATION_EXPORT NSString * _Nullable APSWSubmitCoreWiFiAssociation(
     APSWCoreWiFiPreparation *prepared, BOOL (^gate)(void));
 // Whitelisted native status fields only, never profile or credential descriptions.
 FOUNDATION_EXPORT NSString *APSWReadCoreWiFiStatus(NSObject *interface);
-// Native EAPOL reference experiment: signature and local arguments only.
+// Native EAPOL reference experiment: signature and local arguments.
 FOUNDATION_EXPORT NSString * _Nullable APSWNativeEAPOLSelectorAvailability(NSObject *interface);
 FOUNDATION_EXPORT NSString *APSWInspectNativeEAPOLReference(
     NSObject *interface, NSObject *network, NSData *expectedSSID);
+// Repeat local validation, call the gate immediately before one invocation.
+// No explicit credentials or certificate trust overrides. Nil on API success.
+FOUNDATION_EXPORT NSString * _Nullable APSWSubmitNativeEAPOLAssociation(
+    NSObject *interface, NSObject *network, NSData *expectedSSID, BOOL (^gate)(void));
 NS_ASSUME_NONNULL_END

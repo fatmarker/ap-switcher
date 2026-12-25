@@ -24,6 +24,7 @@ class WiFiMonitor: ObservableObject {
     @Published private(set) var forceBSSIDEnabled = false
     @Published private(set) var coreWiFiDryRunEnabled = true
     @Published private(set) var directCoreWiFiEnabled = false
+    @Published private(set) var nativeEAPOLEnabled = false
     @Published private(set) var forcedAvailabilityStatus = "Connect to WiFi to check runtime support."
     @Published private(set) var associationStatus = "CoreWiFi dry run only. No association will be submitted."
     @Published private(set) var lastAssociationReport = ""
@@ -433,7 +434,7 @@ class WiFiMonitor: ObservableObject {
 
     // Experimental mode is intentionally not persisted across app launches.
     func setForceBSSIDEnabled(_ enabled: Bool) {
-        guard !coreWiFiDryRunEnabled, !directCoreWiFiEnabled, !isRoaming, !scanInFlight, !associationLockedOut else { return }
+        guard !coreWiFiDryRunEnabled, !directCoreWiFiEnabled, !nativeEAPOLEnabled, !isRoaming, !scanInFlight, !associationLockedOut else { return }
         forceBSSIDEnabled = enabled
     }
 
@@ -444,6 +445,7 @@ class WiFiMonitor: ObservableObject {
         if enabled {
             forceBSSIDEnabled = false
             directCoreWiFiEnabled = false
+            nativeEAPOLEnabled = false
         }
         associationStatus = enabled
             ? "CoreWiFi dry run only. No association will be submitted."
@@ -453,9 +455,24 @@ class WiFiMonitor: ObservableObject {
     func setDirectCoreWiFiEnabled(_ enabled: Bool) {
         guard !coreWiFiDryRunEnabled, !isRoaming, !scanInFlight, !associationLockedOut else { return }
         directCoreWiFiEnabled = enabled
-        if enabled { forceBSSIDEnabled = false }
+        if enabled {
+            forceBSSIDEnabled = false
+            nativeEAPOLEnabled = false
+        }
         associationStatus = enabled
             ? "Experimental direct CoreWiFi selected. One explicit request only."
+            : "Live manual association enabled. Switching may interrupt WiFi."
+    }
+
+    func setNativeEAPOLEnabled(_ enabled: Bool) {
+        guard !coreWiFiDryRunEnabled, !isRoaming, !scanInFlight, !associationLockedOut else { return }
+        nativeEAPOLEnabled = enabled
+        if enabled {
+            forceBSSIDEnabled = false
+            directCoreWiFiEnabled = false
+        }
+        associationStatus = enabled
+            ? "Experimental native EAPOL selected. One explicit enterprise request only."
             : "Live manual association enabled. Switching may interrupt WiFi."
     }
 
@@ -578,6 +595,7 @@ class WiFiMonitor: ObservableObject {
 
         let forceBSSID = forceBSSIDEnabled
         let direct = directCoreWiFiEnabled
+        let nativeEAPOL = nativeEAPOLEnabled
         let requestedChannel = ap.channel
         let requestedRSSI = ap.rssi
         let attempt = ManualAssociationAttempt()
@@ -586,7 +604,9 @@ class WiFiMonitor: ObservableObject {
         // Consume scan results: each manual attempt requires a new explicit scan.
         scannedNetworks = [:]
         completedScanAt = nil
-        associationStatus = "Checking security and saved WiFi credentials…"
+        associationStatus = nativeEAPOL
+            ? "Checking native enterprise authentication reference…"
+            : "Checking security and saved WiFi credentials…"
         lastAssociationReport = ""
         let target = ap.bssid
         DispatchQueue.main.asyncAfter(deadline: .now() + 10) { [weak self] in
@@ -603,6 +623,7 @@ class WiFiMonitor: ObservableObject {
             var baseline = "not started"
             var authenticationReport = "not checked"
             var directReport = "not applicable"
+            var eapolReport = "not applicable"
             var nativeBefore = "not applicable"
             var nativeAfter = "not applicable"
             var errorText: String?
@@ -635,11 +656,31 @@ class WiFiMonitor: ObservableObject {
                         throw AssociationPreflightError("Direct CoreWiFi dry-run preflight failed. See diagnostics.")
                     }
                 }
-                let authentication = try AssociationAuthentication.prepare(
-                    currentSecurity: security, target: network,
-                    cancelled: { attempt.isCancelled }
-                )
-                authenticationReport += "; \(authentication.reportLabel)"
+                let authentication: AssociationAuthentication?
+                var nativeSSID: Data?
+                if nativeEAPOL {
+                    guard AssociationSecurity.kind(for: security) == .enterprise,
+                          AssociationSecurity.permits(current: security, targetSupportsCurrent: network.supportsSecurity(security)),
+                          let targetSSID = network.ssidData, !targetSSID.isEmpty,
+                          interface.ssidData() == targetSSID else {
+                        throw AssociationPreflightError("Native EAPOL requires an exact same-SSID enterprise target with matching security.")
+                    }
+                    nativeSSID = targetSSID
+                    authentication = nil
+                    authenticationReport += "; SSID-scoped native EAPOL reference; no app Keychain lookup or explicit credentials"
+                    eapolReport = APSWInspectNativeEAPOLReference(interface, network, targetSSID)
+                    guard eapolReport.contains("Native EAPOL preflight: PASS (local only)") else {
+                        throw AssociationPreflightError("Native EAPOL local preflight failed. See diagnostics.")
+                    }
+                    nativeBefore = APSWReadCoreWiFiStatus(interface)
+                } else {
+                    let saved = try AssociationAuthentication.prepare(
+                        currentSecurity: security, target: network,
+                        cancelled: { attempt.isCancelled }
+                    )
+                    authentication = saved
+                    authenticationReport += "; \(saved.reportLabel)"
+                }
                 guard !attempt.isCancelled,
                       ProcessInfo.processInfo.systemUptime - scanCompleted <= self.scanLifetime,
                       interface.ssid() == originalSSID, interface.bssid() == originalBSSID,
@@ -648,6 +689,9 @@ class WiFiMonitor: ObservableObject {
                 }
                 var prepared: APSWCoreWiFiPreparation?
                 if direct {
+                    guard let authentication = authentication else {
+                        throw AssociationPreflightError("Direct CoreWiFi credentials unavailable.")
+                    }
                     let local = try authentication.prepareDirectCoreWiFi(interface: interface,
                         target: network, interfaceName: interfaceName, bssid: target)
                     directReport = local.report
@@ -670,18 +714,31 @@ class WiFiMonitor: ObservableObject {
                     guard !attempt.isCancelled,
                           ProcessInfo.processInfo.systemUptime - scanCompleted <= self.scanLifetime,
                           interface.ssid() == originalSSID, interface.bssid() == originalBSSID,
-                          interface.security() == security, attempt.beginOnce() else { return false }
+                          interface.security() == security,
+                          network.bssid == target, network.ssid == originalSSID,
+                          network.supportsSecurity(security),
+                          !nativeEAPOL || (nativeSSID != nil && interface.ssidData() == nativeSSID && network.ssidData == nativeSSID),
+                          attempt.beginOnce() else { return false }
                     invoked = true
                     DispatchQueue.main.async {
                         guard self.associationAttempt === attempt, !attempt.isCancelled else { return }
-                        self.associationStatus = direct ? "One direct CoreWiFi association in progress…"
-                            : (forceBSSID ? "One forced BSSID association in progress…" : "One public API association in progress…")
+                        self.associationStatus = nativeEAPOL ? "One native EAPOL association in progress…"
+                            : (direct ? "One direct CoreWiFi association in progress…"
+                            : (forceBSSID ? "One forced BSSID association in progress…" : "One public API association in progress…"))
                     }
                     probe.start()
                     apiStart = ProcessInfo.processInfo.systemUptime
                     return true
                 }
-                if direct {
+                if nativeEAPOL {
+                    guard let nativeSSID = nativeSSID else {
+                        throw AssociationPreflightError("Native EAPOL SSID reference missing.")
+                    }
+                    errorText = APSWSubmitNativeEAPOLAssociation(interface, network, nativeSSID, submitGate)
+                    if !invoked {
+                        throw AssociationPreflightError(errorText ?? "Native EAPOL request not submitted.")
+                    }
+                } else if direct {
                     guard let prepared = prepared else {
                         throw AssociationPreflightError("Direct CoreWiFi preparation missing.")
                     }
@@ -690,6 +747,9 @@ class WiFiMonitor: ObservableObject {
                         throw AssociationPreflightError(errorText ?? "Direct CoreWiFi request not submitted.")
                     }
                 } else {
+                    guard let authentication = authentication else {
+                        throw AssociationPreflightError("Saved credentials unavailable.")
+                    }
                     guard submitGate() else {
                         throw AssociationPreflightError("Connection changed, scan expired or monitoring disabled before submission. Scan again.")
                     }
@@ -713,7 +773,7 @@ class WiFiMonitor: ObservableObject {
                             observations.append(String(format: "+%.0f ms: %@", (ProcessInfo.processInfo.systemUptime - apiStart) * 1000, observation))
                             lastObservation = observation
                         }
-                        if interface.ssid() == originalSSID && actual == target {
+                        if interface.ssid() == originalSSID && actual == target && interface.security() == security {
                             consecutive += 1
                             if consecutive == 2 {
                                 verified = true
@@ -732,7 +792,7 @@ class WiFiMonitor: ObservableObject {
             // Stop probing even if the request was cancelled or failed.
             let measurement = invoked ? probe.finish() : GatewayProbe.Result(postReachable: nil, summary: "outage not measured; no association submitted")
             let eventReport = events.finish(client: self.wifiClient)
-            if direct && invoked { nativeAfter = APSWReadCoreWiFiStatus(interface) }
+            if (direct || nativeEAPOL) && invoked { nativeAfter = APSWReadCoreWiFiStatus(interface) }
             let cancelled = attempt.isCancelled
             if !cancelled && invoked {
                 actual = interface.bssid()
@@ -745,12 +805,13 @@ class WiFiMonitor: ObservableObject {
             let report = [
                 "Time: \(ISO8601DateFormatter().string(from: Date()))",
                 "OS: \(ProcessInfo.processInfo.operatingSystemVersionString)",
-                "Mode: \(direct ? "Direct CoreWiFi (forceBSSID=true, findAndJoinNetwork=false, remember=false)" : (forceBSSID ? "Forced BSSID (private API; forceBSSID=true, remember=false)" : "Public association API"))",
+                "Mode: \(nativeEAPOL ? "Native EAPOL (SSID reference; forceBSSID=true, remember=false)" : (direct ? "Direct CoreWiFi (forceBSSID=true, findAndJoinNetwork=false, remember=false)" : (forceBSSID ? "Forced BSSID (private API; forceBSSID=true, remember=false)" : "Public association API")))",
                 "From: \(originalBSSID) · Requested: \(target) (Ch \(requestedChannel), \(requestedRSSI) dBm at scan)",
                 "Observed: \(actual ?? "not verified")",
                 "Authentication: \(authenticationReport)",
                 "Association API: \(apiText) · Target verification: \(targetText)",
                 "Direct preparation: \(directReport)",
+                "Native EAPOL preparation: \(eapolReport)",
                 "Native status BEFORE (cached; may be stale): \(nativeBefore)",
                 "Native status AFTER (cached; compare timestamps): \(nativeAfter)",
                 "Observation: \(String(format: "%.0f ms", elapsed * 1000))",

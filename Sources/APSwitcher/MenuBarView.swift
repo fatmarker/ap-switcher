@@ -239,6 +239,18 @@ struct MenuBarView: View {
                         .font(.caption2)
                         .foregroundColor(.secondary)
                 } else {
+                Toggle("Native EAPOL (experimental)", isOn: Binding(
+                    get: { monitor.nativeEAPOLEnabled },
+                    set: { monitor.setNativeEAPOLEnabled($0) }
+                ))
+                .toggleStyle(.switch)
+                .controlSize(.small)
+                .disabled(!enabled || monitor.isRoaming || monitor.scanInFlight || monitor.associationLockedOut)
+                if monitor.nativeEAPOLEnabled {
+                    Text("Enterprise only. Uses native SSID authentication reference, without explicit credentials. One request; no fallback. Do not approve unexpected certificate prompts.")
+                        .font(.caption2)
+                        .foregroundColor(.secondary)
+                } else {
                 Toggle("Direct CoreWiFi (experimental)", isOn: Binding(
                     get: { monitor.directCoreWiFiEnabled },
                     set: { monitor.setDirectCoreWiFiEnabled($0) }
@@ -267,7 +279,10 @@ struct MenuBarView: View {
                         .foregroundColor(.secondary)
                 }
                 }
-                Text("Scan, then Connect within 60 seconds. Secured networks require saved WiFi credentials; macOS may ask for Keychain access. Switching can interrupt WiFi.")
+                }
+                Text(monitor.nativeEAPOLEnabled
+                     ? "Scan, then Native Connect within 60 seconds. Switching can interrupt WiFi."
+                     : "Scan, then Connect within 60 seconds. Secured networks require saved WiFi credentials; macOS may ask for Keychain access. Switching can interrupt WiFi.")
                     .font(.caption2)
                     .foregroundColor(.secondary)
                 }
@@ -624,10 +639,10 @@ struct APBarRow: View {
                 Spacer()
                 
                 if !ap.isCurrent {
-                    Button(monitor.coreWiFiDryRunEnabled ? "Inspect" : (monitor.directCoreWiFiEnabled ? "Direct Connect" : (monitor.forceBSSIDEnabled ? "Force Connect" : "Connect"))) { monitor.manualConnect(ap) }
+                    Button(monitor.coreWiFiDryRunEnabled ? "Inspect" : (monitor.nativeEAPOLEnabled ? "Native Connect" : (monitor.directCoreWiFiEnabled ? "Direct Connect" : (monitor.forceBSSIDEnabled ? "Force Connect" : "Connect")))) { monitor.manualConnect(ap) }
                         .controlSize(.small)
                         .disabled(!monitor.canManuallyConnect(ap))
-                        .help(monitor.coreWiFiDryRunEnabled ? "Inspect local CoreWiFi parameters without submitting an association." : (monitor.directCoreWiFiEnabled ? "One direct CoreWiFi request using the existing network profile." : (monitor.forceBSSIDEnabled ? "One exact-BSSID request using the runtime-checked private API." : "One public association request with saved WiFi credentials.")))
+                        .help(monitor.coreWiFiDryRunEnabled ? "Inspect local CoreWiFi parameters without submitting an association." : (monitor.nativeEAPOLEnabled ? "One native EAPOL request using the SSID reference; no explicit credentials." : (monitor.directCoreWiFiEnabled ? "One direct CoreWiFi request using the existing network profile." : (monitor.forceBSSIDEnabled ? "One exact-BSSID request using the runtime-checked private API." : "One public association request with saved WiFi credentials."))))
                 }
 
                 Button {
