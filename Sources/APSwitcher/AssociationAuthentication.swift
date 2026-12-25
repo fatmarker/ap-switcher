@@ -1,6 +1,7 @@
 import Foundation
 import CoreWLAN
 import Security
+import ForcedAssociationBridge
 
 /// Deliberately excludes legacy/unknown security types and avoids security downgrades.
 enum AssociationSecurity {
@@ -113,7 +114,26 @@ enum AssociationAuthentication {
         throw AssociationPreflightError("No accessible saved WiFi credentials found. Profile-managed or certificate-only networks may not expose username/password. WiFi was not changed.")
     }
 
-    func associate(interface: CWInterface, target: CWNetwork) throws {
+    static func forcedAvailability(interface: CWInterface, security: CWSecurity) -> String? {
+        let kind = AssociationSecurity.kind(for: security)
+        guard kind != .unsupported else { return "Current security type is unsupported." }
+        return APSWForcedAssociationAvailability(interface, kind == .enterprise)
+    }
+
+    func associate(interface: CWInterface, target: CWNetwork, forceBSSID: Bool) throws {
+        if forceBSSID {
+            let failure: String?
+            switch self {
+            case .open:
+                failure = APSWForceAssociate(interface, target, nil, nil, false)
+            case .personal(let password, _):
+                failure = APSWForceAssociate(interface, target, nil, password, false)
+            case .enterprise(let username, let password, _):
+                failure = APSWForceAssociate(interface, target, username, password, true)
+            }
+            if let failure = failure { throw AssociationPreflightError(failure) }
+            return
+        }
         switch self {
         case .open:
             try interface.associate(to: target, password: nil)

@@ -20,6 +20,8 @@ class WiFiMonitor: ObservableObject {
     @Published private(set) var preferredBSSIDs: Set<String> = []
     @Published private(set) var isRoaming: Bool = false
     @Published private(set) var associationLockedOut = false
+    @Published private(set) var forceBSSIDEnabled = false
+    @Published private(set) var forcedAvailabilityStatus = "Connect to WiFi to check runtime support."
     @Published private(set) var associationStatus = "Manual connection only. No automatic switching."
     @Published private(set) var lastAssociationReport = ""
     @Published private(set) var preferredMinimumRSSI: Int = -70
@@ -304,7 +306,10 @@ class WiFiMonitor: ObservableObject {
         channel = ch?.channelNumber ?? 0
         channelBand = ch.map { bandName(for: $0) } ?? ""
         isConnected = true
-        currentSecurityLabel = AssociationSecurity.label(for: interface.security())
+        let currentSecurity = interface.security()
+        currentSecurityLabel = AssociationSecurity.label(for: currentSecurity)
+        forcedAvailabilityStatus = AssociationAuthentication.forcedAvailability(interface: interface, security: currentSecurity)
+            ?? "Runtime method and signature available (not proof of authorization or enforcement)."
         hasLocationAccess = currentSSID != nil
         ssid = currentSSID ?? "WiFi (\(channelBand))"
         bssid = currentBSSID ?? ""
@@ -333,6 +338,7 @@ class WiFiMonitor: ObservableObject {
         channel = 0
         channelBand = ""
         currentSecurityLabel = "Unknown"
+        forcedAvailabilityStatus = "Connect to WiFi to check runtime support."
         clearScanResults()
         scanStatus = "Not connected. Rejoin WiFi using macOS."
     }
@@ -422,6 +428,12 @@ class WiFiMonitor: ObservableObject {
         }
     }
 
+    // Experimental mode is intentionally not persisted across app launches.
+    func setForceBSSIDEnabled(_ enabled: Bool) {
+        guard !isRoaming, !scanInFlight, !associationLockedOut else { return }
+        forceBSSIDEnabled = enabled
+    }
+
     /// Eligibility is checked again after the user presses Connect.
     func canManuallyConnect(_ ap: AccessPoint) -> Bool {
         guard monitoringEnabled, !timersPaused, !scanInFlight, !isRoaming,
@@ -451,6 +463,9 @@ class WiFiMonitor: ObservableObject {
             return
         }
 
+        let forceBSSID = forceBSSIDEnabled
+        let requestedChannel = ap.channel
+        let requestedRSSI = ap.rssi
         let attempt = ManualAssociationAttempt()
         associationAttempt = attempt
         isRoaming = true
@@ -468,6 +483,9 @@ class WiFiMonitor: ObservableObject {
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self = self else { return }
             let probe = GatewayProbe(interfaceName: interfaceName)
+            let events = AssociationEventTrace(interfaceName: interfaceName)
+            var observations: [String] = []
+            var lastObservation: String?
             var baseline = "not started"
             var authenticationReport = "not checked"
             var errorText: String?
@@ -486,6 +504,9 @@ class WiFiMonitor: ObservableObject {
                 }
                 let security = interface.security()
                 authenticationReport = "Current: \(AssociationSecurity.label(for: security)); target: \(AssociationSecurity.advertisedLabel(for: network))"
+                if forceBSSID, let reason = AssociationAuthentication.forcedAvailability(interface: interface, security: security) {
+                    throw AssociationPreflightError("Forced BSSID unavailable: \(reason) No fallback was attempted.")
+                }
                 let authentication = try AssociationAuthentication.prepare(
                     currentSecurity: security, target: network,
                     cancelled: { attempt.isCancelled }
@@ -498,6 +519,10 @@ class WiFiMonitor: ObservableObject {
                     throw AssociationPreflightError("Connection changed, scan expired or monitoring disabled during credential check. Scan again.")
                 }
                 baseline = probe.prepare()
+                events.start(client: self.wifiClient)
+                if forceBSSID, let reason = AssociationAuthentication.forcedAvailability(interface: interface, security: security) {
+                    throw AssociationPreflightError("Forced BSSID unavailable: \(reason) No fallback was attempted.")
+                }
                 // Recheck after the optional gateway baseline and any permission prompt.
                 guard !attempt.isCancelled,
                       ProcessInfo.processInfo.systemUptime - scanCompleted <= self.scanLifetime,
@@ -508,12 +533,14 @@ class WiFiMonitor: ObservableObject {
                 invoked = true
                 DispatchQueue.main.async {
                     guard self.associationAttempt === attempt, !attempt.isCancelled else { return }
-                    self.associationStatus = "One authentication-aware association in progress…"
+                    self.associationStatus = forceBSSID ? "One forced BSSID association in progress…" : "One public API association in progress…"
                 }
                 probe.start()
                 let apiStart = ProcessInfo.processInfo.systemUptime
                 do {
-                    try authentication.associate(interface: interface, target: network)
+                    try authentication.associate(interface: interface, target: network, forceBSSID: forceBSSID)
+                } catch let failure as AssociationPreflightError {
+                    errorText = failure.message
                 } catch {
                     // Error descriptions may contain credential or identity information.
                     let ns = error as NSError
@@ -525,6 +552,11 @@ class WiFiMonitor: ObservableObject {
                     var consecutive = 0
                     while !attempt.isCancelled && ProcessInfo.processInfo.systemUptime < deadline {
                         actual = interface.bssid()
+                        let observation = "\(actual ?? "not associated") / Ch \(interface.wlanChannel()?.channelNumber ?? 0)"
+                        if observation != lastObservation {
+                            observations.append(String(format: "+%.0f ms: %@", (ProcessInfo.processInfo.systemUptime - apiStart) * 1000, observation))
+                            lastObservation = observation
+                        }
                         if interface.ssid() == originalSSID && actual == target {
                             consecutive += 1
                             if consecutive == 2 {
@@ -543,8 +575,9 @@ class WiFiMonitor: ObservableObject {
             }
             // Stop probing even if the request was cancelled or failed.
             let measurement = invoked ? probe.finish() : GatewayProbe.Result(postReachable: nil, summary: "outage not measured; no association submitted")
+            let eventReport = events.finish(client: self.wifiClient)
             let cancelled = attempt.isCancelled
-            if !cancelled && invoked && errorText == nil {
+            if !cancelled && invoked {
                 actual = interface.bssid()
                 verified = verified && actual == target && interface.ssid() == originalSSID
             }
@@ -554,12 +587,16 @@ class WiFiMonitor: ObservableObject {
             let success = invoked && verified && !cancelled && errorText == nil && measurement.postReachable != false
             let report = [
                 "Time: \(ISO8601DateFormatter().string(from: Date()))",
-                "From: \(originalBSSID) · Requested: \(target)",
+                "OS: \(ProcessInfo.processInfo.operatingSystemVersionString)",
+                "Mode: \(forceBSSID ? "Forced BSSID (private API; forceBSSID=true, remember=false)" : "Public association API")",
+                "From: \(originalBSSID) · Requested: \(target) (Ch \(requestedChannel), \(requestedRSSI) dBm at scan)",
                 "Observed: \(actual ?? "not verified")",
                 "Authentication: \(authenticationReport)",
                 "CoreWLAN: \(apiText) · Target verification: \(targetText)",
                 "Observation: \(String(format: "%.0f ms", elapsed * 1000))",
                 "Gateway: \(baseline); \(measurement.summary)",
+                "Post-call BSSID samples: \(observations.isEmpty ? "none" : observations.joined(separator: "; "))",
+                "WiFi events: \(eventReport)",
                 "Outcome: \(success ? (measurement.postReachable == true ? "Target and gateway verified" : "Target verified; gateway not measured") : (cancelled ? "Cancelled / monitoring disabled" : (errorText ?? "Target or gateway not verified")))"
             ].joined(separator: "\n")
             NSLog("%@", report)

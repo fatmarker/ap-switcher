@@ -1,4 +1,4 @@
-# AP Switcher — authentication-aware manual association
+# AP Switcher — experimental forced BSSID association
 
 Experimental build: names, starred BSSIDs, thresholds, read-only monitoring, and explicitly requested scans. Stars never initiate a connection. There are no scheduled scans, automatic association attempts, retries, power cycles or forced disconnections.
 
@@ -13,3 +13,13 @@ Experimental build: names, starred BSSIDs, thresholds, read-only monitoring, and
 Disabling monitoring prevents unsubmitted work but cannot cancel a synchronous CoreWLAN call already submitted. There is no automatic preference enforcement, and successful enterprise authentication does not guarantee seamless roaming. Build on macOS with `./scripts/build-and-install.sh release` after quitting the previous version. Use `swift test` to test security routing and the retained selection policy.
 
 MIT — see [LICENSE](LICENSE).
+
+## Experimental Force BSSID mode
+
+Enable the session-only Force BSSID toggle, perform an explicit scan, and click Force Connect. The public association mode remains the default. The private CoreWLAN selectors are resolved at runtime and their complete Objective-C ABI signature is checked before any credential lookup and again before invocation. The bridge passes forceBSSID=true and remember=false, with no automatic fallback or retry. This is a request to CoreWLAN, not a guarantee of enforcement or of zero changes to macOS-managed profiles. No private entitlement, SIP changes, Auto-Join changes, or privileged helper is used. If a method is absent or incompatible, the app aborts without submitting an association. If the OS refuses or ignores it, existing failure containment applies.
+
+The app keeps its macOS 14+ deployment target and does not gate on OS major version. The selectors were observed on macOS 15.8.5; macOS 26 and 27 require separate runtime testing. An available selector does not establish authorization, behavior, or future compatibility. An unsupported runtime can still use passive monitoring and manual scans; the standard public association remains an explicit separate choice.
+
+Diagnostics include OS version, selected mode, target channel/RSSI, observed BSSID/channel changes after the call, and best-effort public BSSID/link event notification times (relative to creation of the attempt trace, not to the association call). Notification registration may fail because Apple documents an event entitlement requirement; no signing or entitlement changes are made in this experiment. Polling remains the verification fallback. Notifications are not evidence of successful association on their own.
+
+The bridge tests exercise missing and incompatible selectors without touching WiFi. Run `swift test` before installing.

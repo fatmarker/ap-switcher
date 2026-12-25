@@ -7,10 +7,12 @@ let package = Package(
         .macOS(.v14)
     ],
     targets: [
+        .target(name: "ForcedAssociationBridge", path: "Sources/ForcedAssociationBridge", publicHeadersPath: "include"),
         .executableTarget(
             name: "APSwitcher",
+            dependencies: ["ForcedAssociationBridge"],
             path: "Sources/APSwitcher"
         ),
-        .testTarget(name: "APSwitcherTests", dependencies: ["APSwitcher"])
+        .testTarget(name: "APSwitcherTests", dependencies: ["APSwitcher", "ForcedAssociationBridge"])
     ]
 )

@@ -209,6 +209,21 @@ struct MenuBarView: View {
                 Text(monitor.scanStatus)
                     .font(.caption2)
                     .foregroundColor(.secondary)
+                Toggle("Force BSSID (experimental)", isOn: Binding(
+                    get: { monitor.forceBSSIDEnabled },
+                    set: { monitor.setForceBSSIDEnabled($0) }
+                ))
+                .toggleStyle(.switch)
+                .controlSize(.small)
+                .disabled(!enabled || monitor.isRoaming || monitor.scanInFlight || monitor.associationLockedOut)
+                if monitor.forceBSSIDEnabled {
+                    Text(monitor.forcedAvailabilityStatus)
+                        .font(.caption2)
+                        .foregroundColor(.secondary)
+                    Text("Uses an undocumented macOS method, with no public-API fallback. Switching may interrupt WiFi. Resets on restart.")
+                        .font(.caption2)
+                        .foregroundColor(.secondary)
+                }
                 Text("Scan, then Connect within 60 seconds. Secured networks require saved WiFi credentials; macOS may ask for Keychain access. Switching can interrupt WiFi.")
                     .font(.caption2)
                     .foregroundColor(.secondary)
@@ -556,10 +571,10 @@ struct APBarRow: View {
                 Spacer()
                 
                 if !ap.isCurrent {
-                    Button("Connect") { monitor.manualConnect(ap) }
+                    Button(monitor.forceBSSIDEnabled ? "Force Connect" : "Connect") { monitor.manualConnect(ap) }
                         .controlSize(.small)
                         .disabled(!monitor.canManuallyConnect(ap))
-                        .help("Check saved WiFi credentials, then make one manual association attempt. Scan again if unavailable.")
+                        .help(monitor.forceBSSIDEnabled ? "One exact-BSSID request using the runtime-checked private API." : "One public association request with saved WiFi credentials.")
                 }
 
                 Button {
